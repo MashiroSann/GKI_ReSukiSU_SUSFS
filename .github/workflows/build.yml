@@ -1021,17 +1021,6 @@ jobs:
             echo "CONFIG_NOMOUNT=y" >> "$DEFCONFIG"
           fi
 
-      # ==================== SUSFS selinux_hide ====================
-      # 新版 SUSFS(784ac9e6+) 的 selinux_hide 依赖 KernelSU 在注入 sepolicy 时
-      # 把 type / 规则登记进 SUSFS 的 sus 注册表；本流程里 BakaSU 变体不会应用
-      # 10_enable_susfs_for_ksu.patch，因此这里补上打点，否则隐藏等于没开。
-      - name: 接入 SUSFS selinux_hide 的 sus 注册表
-        if: ${{ inputs.clean_build != true && inputs.disable_bakasu != true && inputs.enable_susfs && inputs.ksu_variant == 'BakaSU' && inputs.kernel_version == '5.10' }}
-        run: |
-          set -euo pipefail
-          python3 "$GITHUB_WORKSPACE/scripts/apply_susfs_sus_registry.py" \
-            "$KERNEL_ROOT/KernelSU/kernel/selinux/sepolicy.c"
-
       # ==================== SELinux 时序对齐 ====================
       # Duck Detector 1110 新增的 app_zygote attr/current 时序判据，利用
       # SUSFS setprocattr 里 “A 走解析 / B 跳过解析” 的路径差；这里把前导
@@ -1045,29 +1034,6 @@ jobs:
           grep -q 'hmt-timing-align:begin' security/selinux/hooks.c
           echo "SELinux setprocattr 时序对齐已应用："
           grep -n 'hmt-timing-align' security/selinux/hooks.c | head -5
-
-      # ==================== avd.seqno 初始代次 ====================
-      # sync-up 内核启动期间策略重载多次，live policy 的 latest_granting=6，
-      # Duck 的 DirtySepolicy 2.2 一致性检查把 avdSeqNo!=1 判为 WARNING。
-      # 这里让 app 侧 /access 查询返回 stock 初始代次 1。
-      - name: 固定 SELinux avd.seqno 为初始值
-        if: ${{ inputs.clean_build != true && inputs.disable_bakasu != true && inputs.enable_susfs && inputs.kernel_version == '5.10' }}
-        working-directory: ${{ env.KERNEL_ROOT }}/common
-        run: |
-          set -euo pipefail
-          python3 "$GITHUB_WORKSPACE/scripts/apply_avd_seqno_initial.py" .
-          grep -q 'hmt-avd-seqno-initial' security/selinux/ss/services.c
-
-      # ==================== BakaSU sync-up setxattr guard ====================
-      # 上游 PR #662 在 manual hook 模式下把 selinux_hide_init_setxattr() 的定义
-      # 编掉但调用没编掉（链接错误）；fix2 又把定义挪出 #ifndef（编译错误）。
-      # 自适应脚本会把定义/调用都包进同一个 #ifndef 保护。
-      - name: 修补 BakaSU sync-up 的 setxattr guard
-        if: ${{ inputs.clean_build != true && inputs.disable_bakasu != true && inputs.ksu_variant == 'BakaSU' }}
-        run: |
-          set -euo pipefail
-          python3 "$GITHUB_WORKSPACE/scripts/apply_syncup_setxattr_guard.py" \
-            "$KERNEL_ROOT/KernelSU/kernel/feature/selinux_hide.c"
 
       # ==================== sync-up 运行时开关修复 ====================
       # sync-up 的 ksu_selinux_hide_enable() 要求 backup_sepolicy 存在，
