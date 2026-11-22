@@ -1035,16 +1035,14 @@ jobs:
           echo "SELinux setprocattr 时序对齐已应用："
           grep -n 'hmt-timing-align' security/selinux/hooks.c | head -5
 
-      # ==================== sync-up 运行时开关修复 ====================
-      # sync-up 的 ksu_selinux_hide_enable() 要求 backup_sepolicy 存在，
-      # 但 boot-completed 会释放它；于是「关一次再开」后隐藏全部失效。
-      # manual hook 模式下隐藏由内核侧实现，把该检查编译掉即可反复开关。
-      - name: 修复 selinux_hide 运行时开关
-        if: ${{ inputs.clean_build != true && inputs.disable_bakasu != true && inputs.ksu_variant == 'BakaSU' }}
-        run: |
-          set -euo pipefail
-          python3 "$GITHUB_WORKSPACE/scripts/apply_syncup_reenable_fix.py" \
-            "$KERNEL_ROOT/KernelSU/kernel/feature/selinux_hide.c"
+      # ==================== selinux_hide 运行时开关 ====================
+      # 新版 BakaSU（2734e0bc）已把 selinux_hide 拆成 common/auto/susfs：
+      #   - SUSFS 构建只编译 selinux_hide_susfs.c，其 ksu_selinux_hide_backup_in_use()
+      #     直接返回 ksu_selinux_hide_running
+      #   - ksu_selinux_hide_drop_backup_if_unused() 只在 on_boot_completed() 调用一次
+      # 因此只要开机时 selinux_hide 处于开启状态，backup_sepolicy 就会被保留，
+      # 运行时「关一次再开」不会再拿到 -EAGAIN，无需再打 reenable 补丁。
+      # （脚本保留在仓库里，供旧 pin 回滚时使用；此处不再调用）
 
       # ==================== hide_memory_traces ====================
       # 只改 procfs 的输出视图（pagemap 宣告文件页 / smaps 脏页迁移为 clean）。
