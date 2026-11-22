@@ -1909,14 +1909,21 @@ jobs:
       - name: 构建产物自检（可选功能标记）
         run: |
           set -euo pipefail
-          # Image 由「准备内核 Image」步骤 cp 到工作区根目录（见该步骤 SRC_DIR/cp）
-          IMG="$GITHUB_WORKSPACE/Image"
+          # 直接从构建输出目录找 Image（不依赖「准备内核 Image」的 cp 落点）
+          if [ "${{ inputs.android_version }}" == "android12" ] || [ "${{ inputs.android_version }}" == "android13" ]; then
+            IMG="$KERNEL_ROOT/out/${{ inputs.android_version }}-${{ inputs.kernel_version }}/dist/Image"
+          else
+            IMG="$KERNEL_ROOT/bazel-bin/common/kernel_aarch64/Image"
+          fi
+          if [ ! -f "$IMG" ]; then
+            IMG="$GITHUB_WORKSPACE/Image"
+          fi
           if [ ! -f "$IMG" ]; then
             IMG="$KERNEL_ROOT/common/arch/arm64/boot/Image"
           fi
           if [ ! -f "$IMG" ]; then
-            echo "::error::找不到 Image（已尝试工作区根目录与 arch/arm64/boot/）"
-            ls -la "$GITHUB_WORKSPACE"/*.img "$GITHUB_WORKSPACE"/Image 2>/dev/null || true
+            echo "::error::找不到 Image（已尝试构建输出目录、工作区根目录、arch/arm64/boot/）"
+            ls -la "$KERNEL_ROOT/out/"*/dist/Image "$GITHUB_WORKSPACE"/Image 2>/dev/null || true
             exit 1
           fi
           echo "自检目标：$IMG ($(stat -c %s "$IMG") bytes)"
