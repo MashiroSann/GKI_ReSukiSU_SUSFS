@@ -53,22 +53,17 @@ nomount=611f2420abfd49c716e7e1ca685a7b6143eb2cae
 # ==================== BakaSU 的 commit hash ====================
 # 仅当 custom=true 时生效；留空表示跟随 main 分支最新提交
 #
-# 2734e0bc: BakaSU main tip（2026-11-22）。PR #662 已于 2026-11-22 合入。
-#   该版把 selinux_hide 拆成 common/auto/susfs 三个文件：
-#     - SUSFS 构建只编译 selinux_hide_susfs.c（selinux_hide_auto.c 不参与）
-#     - 用 patch_text 接管 selinux_write_op[SEL_ACCESS]，把 avd.seqno 强制为 1
-#       （上游的“kprobes 修 avd_init”方案），消除 DirtySepolicy 的 avdSeqNo 检测点
-#   同时自带新版 SUSFS 需要的 KernelSU 侧集成：
-#     kernel/selinux/sepolicy.c:   susfs_add_sus_type() / susfs_add_sus_avd_allowed_by_type()
-#     kernel/Kconfig:              config KSU_SUSFS_PRIORITY_UID_FILTER
-#     kernel/supercall/dispatch.c: CMD_SUSFS_SET_SUS_PATH_UID_FILTER / SET_PRIORITY_UID_FILTER
+# 44011d7b: BakaSU main，版本码 35293（2026-12-01）。
+#   相比 2734e0bc，包含 SELinux hide policy parsing / original-symbol fallback 修复，
+#   多 SID 对应同一 context 的回归修复，以及 ksu_advance_original_types 兼容接口。
+#   2734e0bc 已包含 PR #662、SUSFS 注册表、priority_uid_filter 与 patch_text avd.seqno=1。
 #
 #   因此构建流程里已移除以下补丁（上游已覆盖）：
 #     - apply_susfs_sus_registry.py      （sepolicy.c 已有打点）
 #     - apply_avd_seqno_initial.py       （上游 patch_text 方案）
 #     - apply_syncup_setxattr_guard.py   （auto.c 在 SUSFS 构建不参与编译）
 #   仍保留 apply_selinux_timing_alignment.py（SUSFS 层的 A/B 时序，上游未处理）。
-bakasu=2734e0bc155759955880f5fb99be640fc5b92156
+bakasu=44011d7bfb16c2a1fce585c4614128b8f10e780b
 
 # ==================== SukiSU 的 commit hash ====================
 # 仅当 custom=true 且使用 SukiSU 变体时生效
