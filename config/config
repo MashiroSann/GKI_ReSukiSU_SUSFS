@@ -18,7 +18,13 @@ custom=true
 # ==================== SUSFS 各分支的 commit hash ====================
 # 仅当 custom=true 时生效；留空表示跟随该分支最新提交
 #
-# 784ac9e6: 2026-11-15，gki-android12-5.10 分支 tip，selinux_hide 重写版。
+# 088fd87d: 2026-12-05，gki-android12-5.10 分支 tip。较 784ac9e6 的新增：
+#   - KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS 重构：符号改为在 scripts/kallsyms.c
+#     生成 kallsyms 表时直接剔除，运行时符号表里根本不存在（不再靠 s_show() 过滤）
+#   - selinux_hide: susfs_av_rule_hash() 桶大小改 16 位 + 去掉重复 hash_32()，
+#     降低 access 查询时序开销；SUS_TYPE_HLIST 里存并比较 type_value 防碰撞误判
+#   - sus_path: 修正 isolated process 判断（所有 isolated 进程都不放行）
+#   - KernelSU 侧同步上游（对应 BakaSU 56dde5d4 / 9db350ac）
 #   新版不再由 KernelSU 侧维护 backup policy，而是在内核侧
 #   security/selinux/{selinuxfs,hooks,ss/services}.c 编译期接管
 #   /sys/fs/selinux/{access,context,status} 与 setprocattr，并依赖两张
@@ -37,7 +43,7 @@ custom=true
 #   app_zygote attr/current A/B 时序判据失去稳定的正时序差。
 #
 # 8930474a: 2026-10-29，旧版全量伪造 selinux_hide，作为回滚点保留备注。
-gki-android12-5.10=784ac9e6fd49bb02499b5b60c57ccc9d0c680204
+gki-android12-5.10=088fd87d11809bc732c9d3d11f16b05af2c26b85
 gki-android13-5.15=
 gki-android14-6.1=
 gki-android15-6.6=
@@ -63,7 +69,7 @@ nomount=611f2420abfd49c716e7e1ca685a7b6143eb2cae
 #     - apply_avd_seqno_initial.py       （上游 patch_text 方案）
 #     - apply_syncup_setxattr_guard.py   （auto.c 在 SUSFS 构建不参与编译）
 #   仍保留 apply_selinux_timing_alignment.py（SUSFS 层的 A/B 时序，上游未处理）。
-bakasu=44011d7bfb16c2a1fce585c4614128b8f10e780b
+bakasu=85ea04dc34812a61b782b89095713f76a4c02b24
 
 # ==================== SukiSU 的 commit hash ====================
 # 仅当 custom=true 且使用 SukiSU 变体时生效
