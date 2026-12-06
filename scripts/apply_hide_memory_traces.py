@@ -355,42 +355,43 @@ ANCHOR_ROLLUP_PATCHED = (
     "\t\t}"
 )
 
-VMF_BODY = """
-	/*
-	 * 伪 memfd 在 maps 里呈现为 rw-s，smaps 的 VmFlags 必须一致。
-	 * 这里自行拼一份只含 rd/wr/sh/mr/mw/ms 的列表，不打印 ex / mx；
-	 * 不依赖本函数内的局部变量 —— 不同内核版本的写法不同（有的用
-	 * flags 局部变量，有的直接用 vma->vm_flags）。
-	 */
-	if (hmt_fake_memfd(vma)) {
-		static const struct {
-			unsigned long flag;
-			const char *name;
-		} hmt_mn[] = {
-			{ VM_READ, "rd" }, { VM_WRITE, "wr" },
-			{ VM_SHARED, "sh" }, { VM_MAYREAD, "mr" },
-			{ VM_MAYWRITE, "mw" }, { VM_MAYSHARE, "ms" },
-		};
-		unsigned long hmt_f = vma->vm_flags & ~(VM_EXEC | VM_MAYEXEC);
-		unsigned int hmt_i;
-
-		seq_puts(m, "VmFlags: ");
-		for (hmt_i = 0; hmt_i < ARRAY_SIZE(hmt_mn); hmt_i++)
-			if (hmt_f & hmt_mn[hmt_i].flag)
-				seq_puts(m, hmt_mn[hmt_i].name);
-		seq_putc(m, '\\n');
-		return;
-	}
-"""
+VMF_BODY = (
+    "\n"
+    "\t/*\n"
+    "\t * 伪 memfd 在 maps 里呈现为 rw-s，smaps 的 VmFlags 必须一致。\n"
+    "\t * 这里自行拼一份只含 rd/wr/sh/mr/mw/ms 的列表，不打印 ex / mx。\n"
+    "\t * 注意：本块只能是「语句」，不能在最外层加声明 —— 内核开了\n"
+    "\t * -Wdeclaration-after-statement（C90），插在函数开头的声明之前\n"
+    "\t * 会直接编译失败。声明都放到 if 的复合语句内部。\n"
+    "\t */\n"
+    "\tif (hmt_fake_memfd(vma)) {\n"
+    "\t\tstatic const struct {\n"
+    "\t\t\tunsigned long flag;\n"
+    "\t\t\tconst char *name;\n"
+    "\t\t} hmt_mn[] = {\n"
+    "\t\t\t{ VM_READ, \"rd\" }, { VM_WRITE, \"wr\" },\n"
+    "\t\t\t{ VM_SHARED, \"sh\" }, { VM_MAYREAD, \"mr\" },\n"
+    "\t\t\t{ VM_MAYWRITE, \"mw\" }, { VM_MAYSHARE, \"ms\" },\n"
+    "\t\t};\n"
+    "\t\tunsigned long hmt_f = vma->vm_flags & ~(VM_EXEC | VM_MAYEXEC);\n"
+    "\t\tunsigned int hmt_i;\n"
+    "\n"
+    "\t\tseq_puts(m, \"VmFlags: \");\n"
+    "\t\tfor (hmt_i = 0; hmt_i < ARRAY_SIZE(hmt_mn); hmt_i++)\n"
+    "\t\t\tif (hmt_f & hmt_mn[hmt_i].flag)\n"
+    "\t\t\t\tseq_puts(m, hmt_mn[hmt_i].name);\n"
+    "\t\tseq_putc(m, \x27\\n\x27);\n"
+    "\t\treturn;\n"
+    "\t}\n"
+)
 
 VMF = VMF_BEGIN + VMF_BODY + VMF_END + "\n"
 
-# 锚定函数定义本身，而不是函数体里的某一变量
-ANCHOR_VMFLAGS = (
-    "show_smap_vma_flags(struct seq_file *m, struct vm_area_struct *vma)\n{"
-)
+# 插在打印语句之前：此时函数内的声明都已结束，不会触发 C90 报错；
+# 且本块只引用 vma，不碰任何局部变量。
+ANCHOR_VMFLAGS = '\tseq_puts(m, "VmFlags: ");'
 
-ANCHOR_VMFLAGS_PATCHED = ANCHOR_VMFLAGS + "\n" + VMF
+ANCHOR_VMFLAGS_PATCHED = VMF + ANCHOR_VMFLAGS
 
 ANCHOR_PAGEMAP = (
     "\tif (page && !PageAnon(page))\n"
