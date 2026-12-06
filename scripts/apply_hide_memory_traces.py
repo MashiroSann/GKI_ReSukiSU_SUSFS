@@ -47,6 +47,9 @@ MAPS_END = "/* --- hmt:maps:end --- */"
 # 放在 show_vma_header_prefix() 之前：它比 show_map_vma() 更早，
 # 而这段又不依赖 mem_size_stats。
 CORE = f"""{CORE_BEGIN}
+/* hmt: 前置声明，供 show_smap_vma_flags 使用 */
+static bool hmt_fake_memfd(const struct vm_area_struct *vma);
+
 #include <linux/dcache.h>
 #include <linux/fs.h>
 #include <linux/kdev_t.h>
@@ -352,25 +355,42 @@ ANCHOR_ROLLUP_PATCHED = (
     "\t\t}"
 )
 
-VMF = f"""{VMF_BEGIN}
+VMF_BODY = """
 	/*
-	 * smaps 的 VmFlags 必须和 maps 里打印的权限一致：
-	 * 伪 memfd 已改成 rw-s，这里同步去掉 ex / mx。
+	 * 伪 memfd 在 maps 里呈现为 rw-s，smaps 的 VmFlags 必须一致。
+	 * 这里自行拼一份只含 rd/wr/sh/mr/mw/ms 的列表，不打印 ex / mx；
+	 * 不依赖本函数内的局部变量 —— 不同内核版本的写法不同（有的用
+	 * flags 局部变量，有的直接用 vma->vm_flags）。
 	 */
-	if (hmt_fake_memfd(vma))
-		flags &= ~(VM_EXEC | VM_MAYEXEC);
-{VMF_END}
+	if (hmt_fake_memfd(vma)) {
+		static const struct {
+			unsigned long flag;
+			const char *name;
+		} hmt_mn[] = {
+			{ VM_READ, "rd" }, { VM_WRITE, "wr" },
+			{ VM_SHARED, "sh" }, { VM_MAYREAD, "mr" },
+			{ VM_MAYWRITE, "mw" }, { VM_MAYSHARE, "ms" },
+		};
+		unsigned long hmt_f = vma->vm_flags & ~(VM_EXEC | VM_MAYEXEC);
+		unsigned int hmt_i;
+
+		seq_puts(m, "VmFlags: ");
+		for (hmt_i = 0; hmt_i < ARRAY_SIZE(hmt_mn); hmt_i++)
+			if (hmt_f & hmt_mn[hmt_i].flag)
+				seq_puts(m, hmt_mn[hmt_i].name);
+		seq_putc(m, '\\n');
+		return;
+	}
 """
 
-ANCHOR_VMFLAGS = '\tseq_puts(m, "VmFlags: ");'
+VMF = VMF_BEGIN + VMF_BODY + VMF_END + "\n"
 
-ANCHOR_VMFLAGS_PATCHED = (
-	f'\t{VMF_BEGIN}\n'
-	'\tif (hmt_fake_memfd(vma))\n'
-	'\t\tflags &= ~(VM_EXEC | VM_MAYEXEC);\n'
-	f'\t{VMF_END}\n'
-	'\tseq_puts(m, "VmFlags: ");'
+# 锚定函数定义本身，而不是函数体里的某一变量
+ANCHOR_VMFLAGS = (
+    "show_smap_vma_flags(struct seq_file *m, struct vm_area_struct *vma)\n{"
 )
+
+ANCHOR_VMFLAGS_PATCHED = ANCHOR_VMFLAGS + "\n" + VMF
 
 ANCHOR_PAGEMAP = (
     "\tif (page && !PageAnon(page))\n"
