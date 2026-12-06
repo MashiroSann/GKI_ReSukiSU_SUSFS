@@ -340,13 +340,9 @@ ANCHOR_NAME_PATCHED = (
 )
 
 # smaps_rollup：逐 VMA 累加，需要做增量修正
-ANCHOR_ROLLUP = (
-    "\tfor (vma = priv->mm->mmap; vma;) {\n"
-    "\t\tsmap_gather_stats(vma, &mss, 0);"
-)
+ANCHOR_ROLLUP = "\t\tsmap_gather_stats(vma, &mss, 0);"
 
 ANCHOR_ROLLUP_PATCHED = (
-    "\tfor (vma = priv->mm->mmap; vma;) {\n"
     "\t\t{\n"
     "\t\t\tstruct mem_size_stats _hmt_before = mss;\n"
     "\n"
@@ -467,7 +463,14 @@ def main():
     src = replace_once(src, ANCHOR_NAME, ANCHOR_NAME_PATCHED, "smaps header/Name line")
 
     # 6) smaps_rollup 增量修正（源码结构随版本/补丁而异，找不到就跳过）
-    src = replace_optional(src, ANCHOR_ROLLUP, ANCHOR_ROLLUP_PATCHED, "smaps_rollup loop")
+    # smaps_rollup：用「循环体内的 gather 语句」作锚点，不依赖循环写法；
+    # 该语句在 rollup 循环里是两个 tab 缩进，与 show_smap 里的一 tab 区分开。
+    _n = src.count(ANCHOR_ROLLUP)
+    if _n == 1:
+        src = src.replace(ANCHOR_ROLLUP, ANCHOR_ROLLUP_PATCHED, 1)
+        print("  [+] smaps_rollup loop: applied")
+    else:
+        print(f"  [!] smaps_rollup loop: anchor count={_n}, skipped")
 
     # 7) pagemap
     src = replace_once(src, ANCHOR_PAGEMAP, ANCHOR_PAGEMAP_PATCHED, "pagemap PM_FILE")
