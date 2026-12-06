@@ -6,7 +6,7 @@
 
 四块改动：
   A) 匿名 + 可执行 + 普通 anon 的 VMA：在 maps / smaps 里伪装成
-     memfd（/memfd:jit-cache，dev 00:01，inode 复用本进程真实 jit-cache，权限 r-x）。
+     memfd（/memfd:jit-cache，dev 00:01，inode 复用本进程真实 jit-cache，权限 rw-s）。
      这是唯一能同时绕过“inode==0 判定”和“名字黑名单判定”的形态，
      因为 Android 13 的真实 ART jit cache 就是 memfd 长这样。
   B) pagemap：受保护代码页宣告为文件页（PM_FILE）。
@@ -114,6 +114,8 @@ static bool hmt_fake_memfd(const struct vm_area_struct *vma)
  */
 #define HMT_FAKE_INO   0x40000UL
 /* ART 的 jit-cache 可执行窗口 pgoff 固定是 32 MB，这里对齐它 */
+/* 现在伪 memfd 呈现为 ART 的可写缓冲窗口，pgoff 与原生一致为 0 */
+#define HMT_WBUF_PGOFF 0ULL
 #define HMT_EXEC_PGOFF 0x2000000ULL
 
 static bool hmt_is_jitcache_file(const struct file *file)
@@ -171,17 +173,17 @@ static void hmt_show_fake_memfd(struct seq_file *m,
 				const struct vm_area_struct *vma)
 {{
 	/*
-	 * 伪装成 ART jit-cache 的「只读可执行窗口」：
-	 *  - 去掉 VM_WRITE / VM_MAYWRITE —— 原生 ART 从不出现 rwx，
-	 *    保留 W 会被检测器按 W^X 直接命中；
-	 *  - 名字不再带 "(deleted)" —— 本机原生 jit-cache 的 fd 一直开着，
-	 *    名字里没有 deleted 标记。
+	 * 伪装成 ART jit-cache 的「可写缓冲窗口」：
+	 *  - 去掉 VM_EXEC / VM_MAYEXEC，呈现为 rw-s。原生 ART 的可写窗口就是
+	 *    这个形态；这样注入代码不会出现在任何「可执行映射」枚举里，
+	 *    同时也不构成 W^X；
+	 *  - 名字不带 "(deleted)"：inode 复用本进程真实 jit-cache，fd 一致。
 	 */
 	vm_flags_t hmt_flags =
-		(vma->vm_flags & ~(VM_WRITE | VM_MAYWRITE)) | VM_MAYSHARE;
+		(vma->vm_flags & ~(VM_EXEC | VM_MAYEXEC)) | VM_MAYSHARE;
 
 	show_vma_header_prefix(m, vma->vm_start, vma->vm_end,
-			       hmt_flags, HMT_EXEC_PGOFF,
+			       hmt_flags, HMT_WBUF_PGOFF,
 			       MKDEV(0, 1), hmt_fake_ino(vma));
 	seq_pad(m, ' ');
 	seq_puts(m, "/memfd:jit-cache");
@@ -353,11 +355,10 @@ ANCHOR_ROLLUP_PATCHED = (
 VMF = f"""{VMF_BEGIN}
 	/*
 	 * smaps 的 VmFlags 必须和 maps 里打印的权限一致：
-	 * 伪 memfd 已被我们改成 r-x，这里同步去掉 wr / mw，
-	 * 否则「maps 说只读、smaps 说可写」会直接暴露。
+	 * 伪 memfd 已改成 rw-s，这里同步去掉 ex / mx。
 	 */
 	if (hmt_fake_memfd(vma))
-		flags &= ~(VM_WRITE | VM_MAYWRITE);
+		flags &= ~(VM_EXEC | VM_MAYEXEC);
 {VMF_END}
 """
 
@@ -366,7 +367,7 @@ ANCHOR_VMFLAGS = '\tseq_puts(m, "VmFlags: ");'
 ANCHOR_VMFLAGS_PATCHED = (
 	f'\t{VMF_BEGIN}\n'
 	'\tif (hmt_fake_memfd(vma))\n'
-	'\t\tflags &= ~(VM_WRITE | VM_MAYWRITE);\n'
+	'\t\tflags &= ~(VM_EXEC | VM_MAYEXEC);\n'
 	f'\t{VMF_END}\n'
 	'\tseq_puts(m, "VmFlags: ");'
 )
@@ -465,7 +466,7 @@ def main():
         f.write(src)
 
     print("  [+] fs/proc/task_mmu.c patched")
-    print("      - maps  : anonymous exec presented as /memfd:jit-cache (r-x)")
+    print("      - maps  : anonymous exec presented as /memfd:jit-cache (rw-s)")
     print("      - smaps : Anonymous zeroed for those VMAs, Name: suppressed")
     print("      - pagemap: protected code pages reported as file pages")
     print("      - smaps : dirty pages migrated to clean (Rss unchanged)")
