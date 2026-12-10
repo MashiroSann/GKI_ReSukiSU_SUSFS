@@ -995,6 +995,24 @@ jobs:
 
           force_y CONFIG_CRYPTO_LIB_ARC4
           grep -nA1 'config CRYPTO_LIB_ARC4' lib/crypto/Kconfig || true
+
+          # kleaf 的模块清单是 modules.bzl 里写死的 Starlark 数组，
+          # 我们把这两项编成内建后必须同步从清单里删掉，否则报
+          # "Unable to find lib/crypto/libarc4.ko / net/rfkill/rfkill.ko"。
+          python3 - <<'PYEOF'
+          import re
+          p = "modules.bzl"
+          s = open(p, encoding="utf-8").read()
+          before = s
+          for entry in ('"lib/crypto/libarc4.ko"', '"net/rfkill/rfkill.ko"'):
+              s = re.sub(r'^\s*' + re.escape(entry) + r',\s*\n', '', s, flags=re.M)
+          if s != before:
+              open(p, "w", encoding="utf-8").write(s)
+              print("  modules.bzl 已移除 libarc4.ko / rfkill.ko 的模块清单项")
+          else:
+              print("  modules.bzl 未找到对应条目，跳过")
+          PYEOF
+          grep -nE 'libarc4|rfkill' modules.bzl || true
           grep -nE '^CONFIG_RFKILL=' "$DEFCONFIG" || true
 
       # 修复上游 SUSFS 回归（aa61fe06 "Make priority_uid_filter as new feature"）：
