@@ -924,13 +924,16 @@ jobs:
               fi
 
               # 修复 6.12.58+: exec.c 头部上下文变化导致 SUSFS 补丁漏掉 susfs_def.h
-              if grep -q 'susfs_is_current_proc_umounted' ./fs/exec.c && ! grep -qF '#include <linux/susfs_def.h>' ./fs/exec.c; then
+              # 新版 SUSFS 在 exec.c 里改用 susfs_is_current_proc_no_su()，
+              # 所以这里按 susfs_is_current_proc 前缀判断，两个符号都覆盖。
+              if grep -q 'susfs_is_current_proc' ./fs/exec.c && ! grep -qF '#include <linux/susfs_def.h>' ./fs/exec.c; then
                 if grep -qF '#include <linux/dma-buf.h>' ./fs/exec.c; then
                   sed -i '/#include <linux\/dma-buf.h>/a #ifdef CONFIG_KSU_SUSFS\n#include <linux\/susfs_def.h>\n#endif' ./fs/exec.c
                 else
                   sed -i '/#include <linux\/ksm.h>/a #ifdef CONFIG_KSU_SUSFS\n#include <linux\/susfs_def.h>\n#endif' ./fs/exec.c
                 fi
                 echo "已修复 exec.c 缺少 susfs_def.h 问题"
+                grep -n 'susfs_is_current_proc' ./include/linux/susfs_def.h ./include/linux/susfs.h 2>/dev/null | head -5 || true
               fi
             fi
           fi
