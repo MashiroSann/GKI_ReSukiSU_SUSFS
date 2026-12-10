@@ -956,6 +956,7 @@ jobs:
       # 在 insmod 时因 Unknown symbol 断裂（cfg80211 → mac80211 → qca_cld3_*）。
       - name: 强制内建 vendor 依赖符号
         if: inputs.clean_build != true
+        working-directory: ${{ env.KERNEL_ROOT }}/common
         run: |
           set -euo pipefail
           force_y() {
@@ -969,8 +970,17 @@ jobs:
             echo "  ${cfg} 强制为 y"
           }
           force_y CONFIG_RFKILL
-          force_y CONFIG_CRYPTO_LIB_ARC4
-          grep -nE '^CONFIG_(RFKILL|CRYPTO_LIB_ARC4)=' "$DEFCONFIG" || true
+
+          # CRYPTO_LIB_ARC4 是无 prompt 的符号（只能被 MAC80211 之类的模块 select 成 m），
+          # defconfig 里写 =y 会被 kleaf 判成 "actual 'm', expected 'y'"。
+          # 直接从 Makefile 层面把它编进内核：vendor 的 mac80211.ko 需要 arc4_setkey /
+          # arc4_crypt（EXPORT_SYMBOL 在 lib/crypto/arc4.c）。
+          if grep -qE '^obj-\$\(CONFIG_CRYPTO_LIB_ARC4\).*libarc4\.o' lib/crypto/Makefile; then
+            sed -i 's|^obj-\$(CONFIG_CRYPTO_LIB_ARC4).*+= libarc4\.o|obj-y\t\t\t+= libarc4.o|' lib/crypto/Makefile
+            echo "  libarc4 改为内建（obj-y）"
+          fi
+          grep -n 'libarc4' lib/crypto/Makefile || true
+          grep -nE '^CONFIG_RFKILL=' "$DEFCONFIG" || true
 
       # 修复上游 SUSFS 回归（aa61fe06 "Make priority_uid_filter as new feature"）：
       # susfs_switch_to_ksu_domain / susfs_restore_creds 两个静态 helper 的调用点
