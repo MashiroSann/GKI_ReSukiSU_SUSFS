@@ -456,30 +456,20 @@ CORE_612 = CORE.replace(REAL_INO_510, REAL_INO_612)
 #  - smaps_rollup 改名为 show_smaps_rollup()。
 # 所以这里给 6.12 单独一套锚点；CORE / SMAP 主体和 5.10 共用。
 
-# show_map() 原文（GKI android16-6.12）：
-#   static int show_map(struct seq_file *m, void *v)
-#   {
-#       struct vm_area_struct *vma = v;
-#       if (vma_pages(vma))
-#           show_map_vma(m, vma);
-#       show_map_pad_vma(vma, m, show_map_vma, false);   // Android 16 的 VMA pad 输出
-#       return 0;
-#   }
-ANCHOR_612_MAPS = (
-    "\tif (vma_pages(vma))\n"
-    "\t\tshow_map_vma(m, vma);"
-)
+# GKI 6.12 各补丁版本的 show_map()/show_smap() 结构不完全一样（2026-03 分支和
+# 当前分支就不一致：有没有 `if (vma_pages(vma))` 守卫、有没有 VMA pad 调用都不同）。
+# 所以 maps 不再依赖函数体：在函数头插一段「伪 memfd 直接返回」，与函数体内容无关；
+# smaps 先试「gather + 头部」整段替换，失败再退回「gather 后插记账 + 就近替换头部」。
+ANCHOR_612_SHOW_MAP_HEAD = "static int show_map(struct seq_file *m, void *v)\n{\n"
 
-MAPS_612_PATCHED = (
+SHOW_MAP_HEAD_PATCHED = (
+    ANCHOR_612_SHOW_MAP_HEAD +
     f"\t{MAPS_BEGIN}\n"
-    "\tif (vma_pages(vma)) {\n"
-    "\t\t/* 匿名可执行段不交给 show_map_vma，自己打一条 memfd 形态的行 */\n"
-    "\t\tif (hmt_fake_memfd(vma))\n"
-    "\t\t\thmt_show_fake_memfd(m, vma);\n"
-    "\t\telse\n"
-    "\t\t\tshow_map_vma(m, vma);\n"
+    "\tif (hmt_fake_memfd((struct vm_area_struct *)v)) {\n"
+    "\t\thmt_show_fake_memfd(m, (struct vm_area_struct *)v);\n"
+    "\t\treturn 0;\n"
     "\t}\n"
-    f"\t{MAPS_END}"
+    f"\t{MAPS_END}\n"
 )
 
 # Android 16 的 VMA pad：show_map/show_smap 末尾会再走一遍 pad 输出，
@@ -615,10 +605,26 @@ def fail(msg):
     sys.exit(1)
 
 
+def dump_anchor_context(src):
+    """锚点没命中时，把 show_map/show_smap 的真实代码打到日志里，便于一次定位。"""
+    for fn in ("static int show_map(", "static int show_smap("):
+        i = src.find(fn)
+        if i < 0:
+            print(f"  [dump] {fn} not found")
+            continue
+        start = src.rfind("\n", 0, i) + 1
+        print(f"  [dump] {fn} (line {src.count(chr(10), 0, i) + 1})")
+        for line in src[start:start + 1600].splitlines()[:40]:
+            print("    | " + line)
+
+
 def replace_once(src, anchor, new, what):
     n = src.count(anchor)
     if n != 1:
+        if n == 0:
+            dump_anchor_context(src)
         fail(f"anchor {what} found {n} time(s), expected 1")
+    print(f"  [+] {what}: applied")
     return src.replace(anchor, new, 1)
 
 
@@ -669,17 +675,41 @@ def patch_510(src):
     return src
 
 
+def patch_612_smap(src):
+    if ANCHOR_612_SMAP_BLOCK in src:
+        return replace_once(src, ANCHOR_612_SMAP_BLOCK, ANCHOR_612_SMAP_BLOCK_PATCHED,
+                            "show_smap gather/header")
+    # 退化路径：结构对不上时，先插记账，再就近替换 gather 之后第一个 show_map_vma
+    gather = "\tsmap_gather_stats(vma, &mss, 0);"
+    if src.count(gather) != 1:
+        dump_anchor_context(src)
+        fail(f"show_smap gather anchor found {src.count(gather)} time(s), expected 1")
+    idx = src.index(gather) + len(gather)
+    src = src[:idx] + f"\n\n\t{SMAP_BEGIN}\n\thmt_adjust_smap(vma, &mss);\n\t{SMAP_END}" + src[idx:]
+    key = "\tshow_map_vma(m, vma);"
+    pos = src.find(key, idx)
+    if pos < 0 or src.find(key, pos + 1) >= 0:
+        dump_anchor_context(src)
+        fail("show_smap header anchor not unique after gather")
+    branch = (
+        "\tif (hmt_fake_memfd(vma))\n"
+        "\t\thmt_show_fake_memfd(m, vma);\n"
+        "\telse\n"
+        "\t\tshow_map_vma(m, vma);"
+    )
+    print("  [+] show_smap gather/header: applied (fallback)")
+    return src[:pos] + branch + src[pos + len(key):]
+
+
 def patch_612(src):
     # 1) 核心谓词（6.12 的 jit-cache inode 查找走 maple tree 迭代器）
     src = replace_once(src, ANCHOR_CORE, CORE_612 + "\n" + ANCHOR_CORE, "show_vma_header_prefix")
-    # 2) maps：show_map() 里的守卫块（GKI 6.12 保留了 if (vma_pages(vma))）
-    src = replace_once(src, ANCHOR_612_MAPS, MAPS_612_PATCHED, "show_map() body")
-    src = replace_optional(src, ANCHOR_612_PAD_MAP, ANCHOR_612_PAD_MAP_PATCHED, "show_map pad line")
+    # 2) maps：在 show_map 函数头插「伪 memfd 直接返回」，不依赖函数体
+    src = replace_once(src, ANCHOR_612_SHOW_MAP_HEAD, SHOW_MAP_HEAD_PATCHED, "show_map() header")
     # 3) smaps 记账辅助
     src = replace_once(src, ANCHOR_HELPERS, SMAP + "\n" + ANCHOR_HELPERS, "show_smap definition")
-    # 4) smaps：记账修正 + 头部（整段替换）
-    src = replace_once(src, ANCHOR_612_SMAP_BLOCK, ANCHOR_612_SMAP_BLOCK_PATCHED,
-                       "show_smap gather/header")
+    # 4) smaps：记账修正 + 头部（整段替换，失败走退化路径）
+    src = patch_612_smap(src)
     src = replace_optional(src, ANCHOR_612_PAD_SMAP, ANCHOR_612_PAD_SMAP_PATCHED,
                            "show_smap pad block")
     # 5) smaps_rollup：主循环必需，放锁重试的两条分支可选
