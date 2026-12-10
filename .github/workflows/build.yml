@@ -971,15 +971,26 @@ jobs:
           }
           force_y CONFIG_RFKILL
 
-          # CRYPTO_LIB_ARC4 是无 prompt 的符号（只能被 MAC80211 之类的模块 select 成 m），
-          # defconfig 里写 =y 会被 kleaf 判成 "actual 'm', expected 'y'"。
-          # 直接从 Makefile 层面把它编进内核：vendor 的 mac80211.ko 需要 arc4_setkey /
-          # arc4_crypt（EXPORT_SYMBOL 在 lib/crypto/arc4.c）。
-          if grep -qE '^obj-\$\(CONFIG_CRYPTO_LIB_ARC4\).*libarc4\.o' lib/crypto/Makefile; then
-            sed -i 's|^obj-\$(CONFIG_CRYPTO_LIB_ARC4).*+= libarc4\.o|obj-y\t\t\t+= libarc4.o|' lib/crypto/Makefile
-            echo "  libarc4 改为内建（obj-y）"
-          fi
-          grep -n 'libarc4' lib/crypto/Makefile || true
+          # CRYPTO_LIB_ARC4 原本没有 prompt，只能被 MAC80211 之类 select 成 m，
+          # defconfig 写 =y 会被 kleaf 判成 "actual 'm', expected 'y'"；
+          # 直接改 Makefile 编内建又会让 kleaf 找不到 libarc4.ko。
+          # 正确做法：给它加一个 prompt，让它变成可配置项，再在 defconfig 里设 y。
+          python3 - <<'PYEOF'
+          import io
+          p = "lib/crypto/Kconfig"
+          s = open(p, encoding="utf-8").read()
+          old = "config CRYPTO_LIB_ARC4\n\ttristate\n"
+          new = "config CRYPTO_LIB_ARC4\n\ttristate \"ARC4 library support\"\n"
+          if old in s:
+              s = s.replace(old, new, 1)
+              open(p, "w", encoding="utf-8").write(s)
+              print("  CRYPTO_LIB_ARC4 已加 prompt")
+          else:
+              print("  CRYPTO_LIB_ARC4 Kconfig 形态不符，跳过")
+          PYEOF
+
+          force_y CONFIG_CRYPTO_LIB_ARC4
+          grep -nA1 'config CRYPTO_LIB_ARC4' lib/crypto/Kconfig || true
           grep -nE '^CONFIG_RFKILL=' "$DEFCONFIG" || true
 
       # 修复上游 SUSFS 回归（aa61fe06 "Make priority_uid_filter as new feature"）：
