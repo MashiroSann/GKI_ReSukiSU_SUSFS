@@ -99,7 +99,7 @@ on:
         type: boolean
         default: false
       hide_memory_traces:
-        description: "Enable hide_memory_traces (5.10 pagemap/smaps view patch)"
+        description: "Enable hide_memory_traces (5.10 / 6.12 pagemap/smaps view patch)"
         type: boolean
         default: false
       cve_2026_43499_patch:

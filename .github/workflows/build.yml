@@ -151,7 +151,7 @@ jobs:
           echo "ZRAM 增强     : ${{ inputs.clean_build != true && inputs.use_zram && !(inputs.android_version == 'android17' && inputs.kernel_version == '6.18') }}"
           echo "BBG 补丁      : ${{ inputs.clean_build != true && inputs.use_bbg }}"
           echo "Re-Kernel     : ${{ inputs.clean_build != true && inputs.use_rekernel && !(inputs.android_version == 'android17' && inputs.kernel_version == '6.18') }}"
-          echo "内存视图      : ${{ inputs.clean_build != true && inputs.hide_memory_traces && inputs.kernel_version == '5.10' }}"
+          echo "内存视图      : ${{ inputs.clean_build != true && inputs.hide_memory_traces && (inputs.kernel_version == '5.10' || inputs.kernel_version == '6.12') }}"
           echo "CVE-2026-43499: ${{ inputs.clean_build != true && inputs.cve_2026_43499_patch && inputs.kernel_version != '6.18' }}"
           echo "NTSync        : ${{ inputs.clean_build != true && inputs.droidspaces != 'off' && inputs.droidspaces_ntsync && !(inputs.android_version == 'android17' && inputs.kernel_version == '6.18') }}"
           echo "NoMount       : ${{ inputs.clean_build != true && inputs.use_nomount }}"
@@ -1049,11 +1049,11 @@ jobs:
       # 不改内存内容、不改 VMA 结构、不新增 Kconfig，也不写 defconfig。
       # 与 SUSFS / NoMount 正交；必须在 SUSFS 之后应用（本步骤已满足）。
       - name: 应用 hide_memory_traces 内存视图补丁
-        if: ${{ inputs.clean_build != true && inputs.hide_memory_traces && inputs.kernel_version == '5.10' }}
+        if: ${{ inputs.clean_build != true && inputs.hide_memory_traces && (inputs.kernel_version == '5.10' || inputs.kernel_version == '6.12') }}
         working-directory: ${{ env.KERNEL_ROOT }}/common
         run: |
           set -euo pipefail
-          python3 "$GITHUB_WORKSPACE/scripts/apply_hide_memory_traces.py" .
+          python3 "$GITHUB_WORKSPACE/scripts/apply_hide_memory_traces.py" . --kernel "${{ inputs.kernel_version }}"
 
           if ! grep -q 'hide_memory_traces:begin' fs/proc/task_mmu.c; then
             echo "::error::hide_memory_traces 补丁未生效"

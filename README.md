@@ -239,7 +239,7 @@ GitHub 的 **Artifacts 下载下来是一个 ZIP**；只解压这一层，里面
 | `droidspaces_ntsync` | `false` | 给 Droidspaces 加 NTSync | 必须先开 Droidspaces。支持 Android 12/5.10、13/5.15、14/6.1、15/6.6、16/6.12；Android 14/5.15 会失败；Android 13/5.10 和 17/6.18 会跳过 |
 | `build_bypass` | `false` | 额外编一个放宽内核模块版本校验的 Image | 会明显增加构建时间；用于诊断模块兼容性，**不是隐藏 root** |
 | `use_nomount` | `false` | NoMount 挂载支持 | 还需要单独安装配套的 [NoMount 模块](https://github.com/maxsteeel/nomount)；clean build 跳过 |
-| `hide_memory_traces` | `false` | 内存观测视图补丁（仅 5.10） | 让 `pagemap` 把只读系统代码页报成文件页、`smaps` 把脏页迁移为 clean。不改内存内容、不改 VMA、不动任何计数器；关闭即完全不生效 |
+| `hide_memory_traces` | `false` | 内存观测视图补丁（5.10 / 6.12） | 让 `pagemap` 把只读系统代码页报成文件页、`smaps` 把脏页迁移为 clean。不改内存内容、不改 VMA、不动任何计数器；关闭即完全不生效 |
 | `supp_op` | `false` | 一加 8E（OnePlus 8E）支持 | 主工作流和自定义工作流都有这个开关；6.18 自动跳过 |
 
 > **Android 17 / 6.18 会自动跳过：** SUSFS、ZRAM/LZ4KD、NTSync、Re-Kernel、一加 8E 和 CVE-2026-43499 修复链。BBG 和 Droidspaces 仍可用。构建日志开头的“构建信息摘要”会列出实际启用的功能。
@@ -259,7 +259,8 @@ GitHub 的 **Artifacts 下载下来是一个 ZIP**；只解压这一层，里面
 
 判定条件是「文件映射 + 可执行 + 只读挂载」，因此在**没有改动的系统上数值完全不变**（幂等），也不需要白名单。
 
-- **适用范围**：仅 5.10（锚点是 5.10 的 `smap_gather_stats` / `pte_to_pagemap_entry`）。
+- **适用范围**：5.10 与 6.12（android16）。两套锚点分开维护：5.10 用 `smap_gather_stats` / `pte_to_pagemap_entry` 的旧结构；6.12 的 `show_map()` 没有 `vma_pages` 守卫、`smaps` 不再打印 `Name:`、`pagemap` 的 `PM_FILE` 走 folio/THP 两条路径、`smaps_rollup` 改名 `show_smaps_rollup()` 且多出两条放锁重试分支。
+- **6.12 的 inode 复用**：6.12 起 `mm->mmap` / `vm_next` 已移除（VMA 改成 maple tree），脚本用 `vma_iter_init()` + `for_each_vma()` 找真实 `memfd:jit-cache` 的 inode，观感与 5.10 版本一致。
 - **与 SUSFS / NoMount 的关系**：三个开关正交。SUSFS 的 `SUS_MAP` 在更早的 early-return 就跳过对应 VMA，NoMount 只做 dentry/inode 劫持，都不与本补丁冲突；但本补丁必须在 SUSFS **之后**应用（工作流顺序已保证）。
 - **不做什么**：不改内存内容、不改 VMA 数量、不动 `VmSize`/`statm`/`stat`/`smaps_rollup`；进程直接读自己内存仍然读得到原字节。
 - **关闭**：不勾选即可，内核与打补丁前逐字节等价。

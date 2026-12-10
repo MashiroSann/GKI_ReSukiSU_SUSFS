@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""hide_memory_traces —— 内核侧“内存观测视图”补丁（GKI 5.10 / ACK）
+"""hide_memory_traces —— 内核侧“内存观测视图”补丁（GKI 5.10 / 6.12）
 
 作用范围：只改 procfs 的**输出视图**，不改内存内容、不改 VMA 结构、
 不动任何计数器（VmSize / statm / stat / smaps_rollup 全部保持真实）。
@@ -20,7 +20,7 @@
            或 A 命中的 VMA
 
 用法：
-  python3 apply_hide_memory_traces.py <kernel_tree> [--check]
+  python3 apply_hide_memory_traces.py <kernel_tree> [--check] [--kernel 5.10|6.12]
 
 退出码：
   0 成功（或已打过，跳过）
@@ -403,6 +403,186 @@ ANCHOR_PAGEMAP_PATCHED = (
     "\t/* --- hide_memory_traces:end --- */"
 )
 
+# 6.12 没有 mm->mmap / vm_next（VMA 改成 maple tree），真实 jit-cache inode 的查找
+# 必须换成 VMA 迭代器；其它部分和 5.10 共用。
+REAL_INO_510 = """static unsigned long hmt_real_jit_ino(const struct vm_area_struct *vma)
+{
+	const struct vm_area_struct *v;
+
+	if (!vma->vm_mm)
+		return 0;
+
+	for (v = vma->vm_mm->mmap; v; v = v->vm_next) {
+		if (!v->vm_file)
+			continue;
+		if (!hmt_is_jitcache_file(v->vm_file))
+			continue;
+		return file_inode(v->vm_file)->i_ino;
+	}
+	return 0;
+}"""
+
+REAL_INO_612 = """static unsigned long hmt_real_jit_ino(const struct vm_area_struct *vma)
+{
+	struct vma_iterator vmi;
+	struct vm_area_struct *v;
+
+	if (!vma->vm_mm)
+		return 0;
+
+	/* 6.12 起没有 mm->mmap / vm_next，用 maple tree 的 VMA 迭代器 */
+	vma_iter_init(&vmi, vma->vm_mm, 0);
+	for_each_vma(vmi, v) {
+		if (!v->vm_file)
+			continue;
+		if (!hmt_is_jitcache_file(v->vm_file))
+			continue;
+		return file_inode(v->vm_file)->i_ino;
+	}
+	return 0;
+}"""
+
+# CORE 里唯一和内核版本相关的就是 hmt_real_jit_ino 的遍历方式，按版本替换
+if REAL_INO_510 not in CORE:
+    raise SystemExit("internal error: REAL_INO_510 not found in CORE")
+CORE_612 = CORE.replace(REAL_INO_510, REAL_INO_612)
+
+# ---------------------------------------------------------------- 6.12
+#
+# 6.12 的 fs/proc/task_mmu.c 与 5.10 差异很大：
+#  - show_map() 不再有 `if (vma_pages(vma))` 守卫，函数体只剩一行调用；
+#  - smaps 不再打印 Name:（vma_get_anon_name/seq_print_vma_name 已移除）；
+#  - pagemap 的 PM_FILE 判定改用 folio，且 THP 走单独的 pmd_range 分支；
+#  - smaps_rollup 改名为 show_smaps_rollup()。
+# 所以这里给 6.12 单独一套锚点；CORE / SMAP 主体和 5.10 共用。
+
+# show_map() 原文（6.12）
+ANCHOR_612_MAPS = (
+    "static int show_map(struct seq_file *m, void *v)\n"
+    "{\n"
+    "\tshow_map_vma(m, v);\n"
+    "\treturn 0;\n"
+    "}"
+)
+
+MAPS_612_PATCHED = (
+    "static int show_map(struct seq_file *m, void *v)\n"
+    "{\n"
+    "\tstruct vm_area_struct *vma = v;\n"
+    "\n"
+    f"\t{MAPS_BEGIN}\n"
+    "\t/* 匿名可执行段不交给 show_map_vma，自己打一条 memfd 形态的行 */\n"
+    "\tif (hmt_fake_memfd(vma))\n"
+    "\t\thmt_show_fake_memfd(m, vma);\n"
+    "\telse\n"
+    "\t\tshow_map_vma(m, v);\n"
+    f"\t{MAPS_END}\n"
+    "\treturn 0;\n"
+    "}"
+)
+
+# show_smap() 里唯一一次 show_map_vma(m, vma)：换成 memfd 形态的头部
+ANCHOR_612_SMAP_HEADER = "\tshow_map_vma(m, vma);"
+
+SMAPS_HEADER_612_PATCHED = (
+    "\tif (hmt_fake_memfd(vma))\n"
+    "\t\thmt_show_fake_memfd(m, vma);\n"
+    "\telse\n"
+    "\t\tshow_map_vma(m, vma);"
+)
+
+# pte_to_pagemap_entry()：PM_FILE 判定在 return make_pme() 之前
+ANCHOR_612_PAGEMAP = (
+    "\tif (vma->vm_flags & VM_SOFTDIRTY)\n"
+    "\t\tflags |= PM_SOFT_DIRTY;\n"
+    "\n"
+    "\treturn make_pme(frame, flags);"
+)
+
+PAGEMAP_612_PATCHED = (
+    "\tif (vma->vm_flags & VM_SOFTDIRTY)\n"
+    "\t\tflags |= PM_SOFT_DIRTY;\n"
+    "\t/* --- hide_memory_traces:begin --- */\n"
+    "\tif (hmt_report_file(vma))\n"
+    "\t\tflags |= PM_FILE;\n"
+    "\t/* --- hide_memory_traces:end --- */\n"
+    "\n"
+    "\treturn make_pme(frame, flags);"
+)
+
+# pagemap_pmd_range() 的 THP 分支：同样把受保护页宣告成文件页
+ANCHOR_612_THP = (
+    "\t\tif (page) {\n"
+    "\t\t\tfolio = page_folio(page);\n"
+    "\t\t\tif (!folio_test_anon(folio))\n"
+    "\t\t\t\tflags |= PM_FILE;\n"
+    "\t\t}\n"
+    "\n"
+    "\t\tfor (; addr != end; addr += PAGE_SIZE, idx++) {"
+)
+
+THP_612_PATCHED = (
+    "\t\tif (page) {\n"
+    "\t\t\tfolio = page_folio(page);\n"
+    "\t\t\tif (!folio_test_anon(folio))\n"
+    "\t\t\t\tflags |= PM_FILE;\n"
+    "\t\t}\n"
+    "\n"
+    "\t\tif (hmt_report_file(vma))\n"
+    "\t\t\tflags |= PM_FILE;\n"
+    "\n"
+    "\t\tfor (; addr != end; addr += PAGE_SIZE, idx++) {"
+)
+
+# 6.12 的 show_smaps_rollup() 有三处累积（主循环 + 放锁重试的两条分支），
+# 每一处都要做增量修正；只用 5.10 那条两 tab 锚点会命中两个位置。
+ANCHOR_612_ROLLUP_MAIN = (
+    "\tvma_start = vma->vm_start;\n"
+    "\tdo {\n"
+    "\t\tsmap_gather_stats(vma, &mss, 0);"
+)
+
+ANCHOR_612_ROLLUP_MAIN_PATCHED = (
+    "\tvma_start = vma->vm_start;\n"
+    "\tdo {\n"
+    "\t\t{\n"
+    "\t\t\tstruct mem_size_stats _hmt_before = mss;\n"
+    "\n"
+    "\t\t\tsmap_gather_stats(vma, &mss, 0);\n"
+    "\t\t\thmt_adjust_smap_delta(vma, &mss, &_hmt_before);\n"
+    "\t\t}"
+)
+
+ANCHOR_612_ROLLUP_RETRY = (
+    "\t\t\tif (vma->vm_start >= last_vma_end) {\n"
+    "\t\t\t\tsmap_gather_stats(vma, &mss, 0);"
+)
+
+ANCHOR_612_ROLLUP_RETRY_PATCHED = (
+    "\t\t\tif (vma->vm_start >= last_vma_end) {\n"
+    "\t\t\t\t{\n"
+    "\t\t\t\t\tstruct mem_size_stats _hmt_before = mss;\n"
+    "\n"
+    "\t\t\t\t\tsmap_gather_stats(vma, &mss, 0);\n"
+    "\t\t\t\t\thmt_adjust_smap_delta(vma, &mss, &_hmt_before);\n"
+    "\t\t\t\t}"
+)
+
+ANCHOR_612_ROLLUP_PARTIAL = (
+    "\t\t\tif (vma->vm_end > last_vma_end) {\n"
+    "\t\t\t\tsmap_gather_stats(vma, &mss, last_vma_end);"
+)
+
+ANCHOR_612_ROLLUP_PARTIAL_PATCHED = (
+    "\t\t\tif (vma->vm_end > last_vma_end) {\n"
+    "\t\t\t\t{\n"
+    "\t\t\t\t\tstruct mem_size_stats _hmt_before = mss;\n"
+    "\n"
+    "\t\t\t\t\tsmap_gather_stats(vma, &mss, last_vma_end);\n"
+    "\t\t\t\t\thmt_adjust_smap_delta(vma, &mss, &_hmt_before);\n"
+    "\t\t\t\t}"
+)
+
 
 def fail(msg):
     print(f"  [x] {msg}")
@@ -428,14 +608,92 @@ def replace_optional(src, anchor, new, what):
     return src.replace(anchor, new, 1)
 
 
+def detect_series(src):
+    """按源码特征判断内核系列（6.12 才有 show_smaps_rollup / pagemap_scan）。"""
+    if "show_smaps_rollup" in src or "pagemap_scan_ops" in src:
+        return "6.12"
+    return "5.10"
+
+
+def apply_rollup_optional(src):
+    n = src.count(ANCHOR_ROLLUP)
+    if n == 1:
+        print("  [+] smaps_rollup loop: applied")
+        return src.replace(ANCHOR_ROLLUP, ANCHOR_ROLLUP_PATCHED, 1)
+    print(f"  [!] smaps_rollup loop: anchor count={n}, skipped")
+    return src
+
+
+def patch_510(src):
+    # 1) 核心谓词（必须在 show_map_vma / show_smap 之前）
+    src = replace_once(src, ANCHOR_CORE, CORE + "\n" + ANCHOR_CORE, "show_vma_header_prefix")
+    # 2) maps：伪 memfd 行
+    src = replace_once(src, ANCHOR_MAPS, ANCHOR_MAPS_PATCHED, "show_map_vma header")
+    # 3) smaps 记账辅助（需要 struct mem_size_stats）
+    src = replace_once(src, ANCHOR_HELPERS, SMAP + "\n" + ANCHOR_HELPERS, "show_smap definition")
+    # 4) smaps 调用点
+    src = replace_once(src, ANCHOR_SMAP, ANCHOR_SMAP_PATCHED, "smap_gather_stats/show_map_vma")
+    # 5) smaps 头部 + Name: 行
+    src = replace_once(src, ANCHOR_NAME, ANCHOR_NAME_PATCHED, "smaps header/Name line")
+    # 6) smaps_rollup 增量修正（找不到就跳过）
+    src = apply_rollup_optional(src)
+    # 7) pagemap
+    src = replace_once(src, ANCHOR_PAGEMAP, ANCHOR_PAGEMAP_PATCHED, "pagemap PM_FILE")
+    src = replace_optional(src, ANCHOR_VMFLAGS, ANCHOR_VMFLAGS_PATCHED, "smaps VmFlags")
+    return src
+
+
+def patch_612(src):
+    # 1) 核心谓词（6.12 的 jit-cache inode 查找走 maple tree 迭代器）
+    src = replace_once(src, ANCHOR_CORE, CORE_612 + "\n" + ANCHOR_CORE, "show_vma_header_prefix")
+    # 2) maps：show_map() 函数体（6.12 没有 vma_pages 守卫）
+    src = replace_once(src, ANCHOR_612_MAPS, MAPS_612_PATCHED, "show_map() body")
+    # 3) smaps 记账辅助
+    src = replace_once(src, ANCHOR_HELPERS, SMAP + "\n" + ANCHOR_HELPERS, "show_smap definition")
+    # 4) smaps 调用点
+    src = replace_once(src, ANCHOR_SMAP, ANCHOR_SMAP_PATCHED, "smap_gather_stats/show_map_vma")
+    # 5) smaps 头部（6.12 不再打印 Name:，只换头部）
+    src = replace_once(src, ANCHOR_612_SMAP_HEADER, SMAPS_HEADER_612_PATCHED, "smaps header")
+    # 6) smaps_rollup：主循环必需，放锁重试的两条分支可选
+    src = replace_once(src, ANCHOR_612_ROLLUP_MAIN, ANCHOR_612_ROLLUP_MAIN_PATCHED,
+                       "smaps_rollup main loop")
+    src = replace_optional(src, ANCHOR_612_ROLLUP_RETRY, ANCHOR_612_ROLLUP_RETRY_PATCHED,
+                           "smaps_rollup retry (full)")
+    src = replace_optional(src, ANCHOR_612_ROLLUP_PARTIAL, ANCHOR_612_ROLLUP_PARTIAL_PATCHED,
+                           "smaps_rollup retry (partial)")
+    # 7) pagemap：PTE 路径 + THP 路径
+    src = replace_once(src, ANCHOR_612_PAGEMAP, PAGEMAP_612_PATCHED, "pagemap PM_FILE")
+    src = replace_optional(src, ANCHOR_612_THP, THP_612_PATCHED, "pagemap THP PM_FILE")
+    src = replace_optional(src, ANCHOR_VMFLAGS, ANCHOR_VMFLAGS_PATCHED, "smaps VmFlags")
+    return src
+
+
 def main():
-    args = [a for a in sys.argv[1:] if not a.startswith("--")]
-    check_only = "--check" in sys.argv
+    argv = sys.argv[1:]
+    check_only = "--check" in argv
+    kernel = ""
+    positional = []
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        if a == "--check":
+            i += 1
+            continue
+        if a == "--kernel":
+            if i + 1 >= len(argv):
+                fail("--kernel 需要一个值，例如 --kernel 6.12")
+            kernel = argv[i + 1]
+            i += 2
+            continue
+        if a.startswith("--"):
+            fail(f"unknown option: {a}")
+        positional.append(a)
+        i += 1
 
-    if len(args) != 1:
-        fail("usage: apply_hide_memory_traces.py <kernel_tree> [--check]")
+    if len(positional) != 1:
+        fail("usage: apply_hide_memory_traces.py <kernel_tree> [--check] [--kernel 5.10|6.12]")
 
-    root = args[0]
+    root = positional[0]
     path = os.path.join(root, "fs", "proc", "task_mmu.c")
     if not os.path.isfile(path):
         fail(f"not found: {path}")
@@ -447,34 +705,12 @@ def main():
         print("  [=] hide_memory_traces already applied, skipping")
         return 0
 
-    # 1) 核心谓词（必须在 show_map_vma / show_smap 之前）
-    src = replace_once(src, ANCHOR_CORE, CORE + "\n" + ANCHOR_CORE, "show_vma_header_prefix")
+    series = kernel.strip() or detect_series(src)
+    if series not in ("5.10", "6.12"):
+        fail(f"unsupported kernel series: {series}（目前只支持 5.10 / 6.12）")
+    print(f"  [i] kernel series: {series}")
 
-    # 2) maps：伪 memfd 行
-    src = replace_once(src, ANCHOR_MAPS, ANCHOR_MAPS_PATCHED, "show_map_vma header")
-
-    # 3) smaps 记账辅助（需要 struct mem_size_stats）
-    src = replace_once(src, ANCHOR_HELPERS, SMAP + "\n" + ANCHOR_HELPERS, "show_smap definition")
-
-    # 4) smaps 调用点
-    src = replace_once(src, ANCHOR_SMAP, ANCHOR_SMAP_PATCHED, "smap_gather_stats/show_map_vma")
-
-    # 5) smaps 头部 + Name: 行
-    src = replace_once(src, ANCHOR_NAME, ANCHOR_NAME_PATCHED, "smaps header/Name line")
-
-    # 6) smaps_rollup 增量修正（源码结构随版本/补丁而异，找不到就跳过）
-    # smaps_rollup：用「循环体内的 gather 语句」作锚点，不依赖循环写法；
-    # 该语句在 rollup 循环里是两个 tab 缩进，与 show_smap 里的一 tab 区分开。
-    _n = src.count(ANCHOR_ROLLUP)
-    if _n == 1:
-        src = src.replace(ANCHOR_ROLLUP, ANCHOR_ROLLUP_PATCHED, 1)
-        print("  [+] smaps_rollup loop: applied")
-    else:
-        print(f"  [!] smaps_rollup loop: anchor count={_n}, skipped")
-
-    # 7) pagemap
-    src = replace_once(src, ANCHOR_PAGEMAP, ANCHOR_PAGEMAP_PATCHED, "pagemap PM_FILE")
-    src = replace_optional(src, ANCHOR_VMFLAGS, ANCHOR_VMFLAGS_PATCHED, "smaps VmFlags")
+    src = patch_612(src) if series == "6.12" else patch_510(src)
 
     for marker, expect in ((CORE_BEGIN, 1), (CORE_END, 1),
                            (SMAP_BEGIN, 2), (SMAP_END, 2),
@@ -491,7 +727,8 @@ def main():
 
     print("  [+] fs/proc/task_mmu.c patched")
     print("      - maps  : anonymous exec presented as /memfd:jit-cache (rw-s)")
-    print("      - smaps : Anonymous zeroed for those VMAs, Name: suppressed")
+    print("      - smaps : Anonymous zeroed for those VMAs" +
+          ("" if series != "5.10" else ", Name: suppressed"))
     print("      - pagemap: protected code pages reported as file pages")
     print("      - smaps : dirty pages migrated to clean (Rss unchanged)")
     return 0
