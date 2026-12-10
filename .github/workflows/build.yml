@@ -402,8 +402,12 @@ jobs:
             done
           }
 
-          # 克隆 GCC 工具链 (用于 5.x 内核)
-          git clone https://github.com/LineageOS/android_prebuilts_gcc_linux-x86_aarch64_aarch64-linux-gnu-6.4.1.git gcc
+          # 克隆 GCC 工具链（只有 5.x 内核用 GCC；6.x 走 clang + kleaf，不需要它）
+          if [[ "${{ inputs.kernel_version }}" == 5.* ]]; then
+            git clone https://github.com/LineageOS/android_prebuilts_gcc_linux-x86_aarch64_aarch64-linux-gnu-6.4.1.git gcc
+          else
+            echo "跳过 GCC 工具链克隆（${{ inputs.kernel_version }} 用 clang）"
+          fi
 
           FORMATTED_BRANCH="${{ inputs.android_version }}-${{ inputs.kernel_version }}-${{ inputs.os_patch_level }}"
           echo "初始化 repo，分支: common-${FORMATTED_BRANCH}"
