@@ -949,6 +949,29 @@ jobs:
       - name: 备份原始 defconfig
         run: cp "$DEFCONFIG" "$DEFCONFIG.orig"
 
+      # ==================== 强制内建 vendor 依赖符号 ====================
+      # vendor 的 cfg80211.ko / mac80211.ko 依赖 rfkill_* / arc4_* 符号，
+      # 而 AnyKernel3 只替换 Image、不带内核模块；stock 内核这两项是内建的（=y）。
+      # 我们编成 =m 时设备上既没有 rfkill.ko 也没有 arc4.ko，Wi-Fi 驱动链会
+      # 在 insmod 时因 Unknown symbol 断裂（cfg80211 → mac80211 → qca_cld3_*）。
+      - name: 强制内建 vendor 依赖符号
+        if: inputs.clean_build != true
+        run: |
+          set -euo pipefail
+          force_y() {
+            local cfg="$1"
+            if grep -q "^${cfg}=y" "$DEFCONFIG"; then
+              echo "  ${cfg} 已是 y"
+              return 0
+            fi
+            sed -i "/^${cfg}=m$/d; /^# ${cfg} is not set$/d" "$DEFCONFIG"
+            echo "${cfg}=y" >> "$DEFCONFIG"
+            echo "  ${cfg} 强制为 y"
+          }
+          force_y CONFIG_RFKILL
+          force_y CONFIG_CRYPTO_LIB_ARC4
+          grep -nE '^CONFIG_(RFKILL|CRYPTO_LIB_ARC4)=' "$DEFCONFIG" || true
+
       # 修复上游 SUSFS 回归（aa61fe06 "Make priority_uid_filter as new feature"）：
       # susfs_switch_to_ksu_domain / susfs_restore_creds 两个静态 helper 的调用点
       # 被移进 CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER，未启用该特性时会触发
