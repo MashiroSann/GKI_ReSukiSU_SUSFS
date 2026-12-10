@@ -137,7 +137,7 @@ on:
         type: boolean
         default: false
       hide_memory_traces:
-        description: "Enable hide_memory_traces (5.10 pagemap/smaps view patch)"
+        description: "Enable hide_memory_traces (5.10 / 6.12 pagemap/smaps view patch)"
         required: false
         type: boolean
         default: false
