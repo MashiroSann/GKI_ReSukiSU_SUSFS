@@ -456,35 +456,61 @@ CORE_612 = CORE.replace(REAL_INO_510, REAL_INO_612)
 #  - smaps_rollup 改名为 show_smaps_rollup()。
 # 所以这里给 6.12 单独一套锚点；CORE / SMAP 主体和 5.10 共用。
 
-# show_map() 原文（6.12）
+# show_map() 原文（GKI android16-6.12）：
+#   static int show_map(struct seq_file *m, void *v)
+#   {
+#       struct vm_area_struct *vma = v;
+#       if (vma_pages(vma))
+#           show_map_vma(m, vma);
+#       show_map_pad_vma(vma, m, show_map_vma, false);   // Android 16 的 VMA pad 输出
+#       return 0;
+#   }
 ANCHOR_612_MAPS = (
-    "static int show_map(struct seq_file *m, void *v)\n"
-    "{\n"
-    "\tshow_map_vma(m, v);\n"
-    "\treturn 0;\n"
-    "}"
+    "\tif (vma_pages(vma))\n"
+    "\t\tshow_map_vma(m, vma);"
 )
 
 MAPS_612_PATCHED = (
-    "static int show_map(struct seq_file *m, void *v)\n"
-    "{\n"
-    "\tstruct vm_area_struct *vma = v;\n"
-    "\n"
     f"\t{MAPS_BEGIN}\n"
-    "\t/* 匿名可执行段不交给 show_map_vma，自己打一条 memfd 形态的行 */\n"
-    "\tif (hmt_fake_memfd(vma))\n"
-    "\t\thmt_show_fake_memfd(m, vma);\n"
-    "\telse\n"
-    "\t\tshow_map_vma(m, v);\n"
-    f"\t{MAPS_END}\n"
-    "\treturn 0;\n"
-    "}"
+    "\tif (vma_pages(vma)) {\n"
+    "\t\t/* 匿名可执行段不交给 show_map_vma，自己打一条 memfd 形态的行 */\n"
+    "\t\tif (hmt_fake_memfd(vma))\n"
+    "\t\t\thmt_show_fake_memfd(m, vma);\n"
+    "\t\telse\n"
+    "\t\t\tshow_map_vma(m, vma);\n"
+    "\t}\n"
+    f"\t{MAPS_END}"
 )
 
-# show_smap() 里唯一一次 show_map_vma(m, vma)：换成 memfd 形态的头部
-ANCHOR_612_SMAP_HEADER = "\tshow_map_vma(m, vma);"
+# Android 16 的 VMA pad：show_map/show_smap 末尾会再走一遍 pad 输出，
+# 伪 memfd 段必须跳过，否则会从 pad 那段把真实身份打出来。
+ANCHOR_612_PAD_MAP = "\tshow_map_pad_vma(vma, m, show_map_vma, false);"
+ANCHOR_612_PAD_MAP_PATCHED = (
+    "\tif (!hmt_fake_memfd(vma))\n"
+    "\t\tshow_map_pad_vma(vma, m, show_map_vma, false);"
+)
 
-SMAPS_HEADER_612_PATCHED = (
+ANCHOR_612_PAD_SMAP = "\tshow_map_pad_vma(vma, m, show_smap, true);"
+ANCHOR_612_PAD_SMAP_PATCHED = (
+    "\tif (!hmt_fake_memfd(vma))\n"
+    "\t\tshow_map_pad_vma(vma, m, show_smap, true);"
+)
+
+# show_smap() 里 gather + 头部是一段连续代码，直接整段替换：
+# 先做记账修正，再把头部换成 memfd 形态
+ANCHOR_612_SMAP_BLOCK = (
+    "\tsmap_gather_stats(vma, &mss, 0);\n"
+    "\n"
+    "\tshow_map_vma(m, vma);"
+)
+
+ANCHOR_612_SMAP_BLOCK_PATCHED = (
+    "\tsmap_gather_stats(vma, &mss, 0);\n"
+    "\n"
+    f"\t{SMAP_BEGIN}\n"
+    "\thmt_adjust_smap(vma, &mss);\n"
+    f"\t{SMAP_END}\n"
+    "\n"
     "\tif (hmt_fake_memfd(vma))\n"
     "\t\thmt_show_fake_memfd(m, vma);\n"
     "\telse\n"
@@ -646,22 +672,24 @@ def patch_510(src):
 def patch_612(src):
     # 1) 核心谓词（6.12 的 jit-cache inode 查找走 maple tree 迭代器）
     src = replace_once(src, ANCHOR_CORE, CORE_612 + "\n" + ANCHOR_CORE, "show_vma_header_prefix")
-    # 2) maps：show_map() 函数体（6.12 没有 vma_pages 守卫）
+    # 2) maps：show_map() 里的守卫块（GKI 6.12 保留了 if (vma_pages(vma))）
     src = replace_once(src, ANCHOR_612_MAPS, MAPS_612_PATCHED, "show_map() body")
+    src = replace_optional(src, ANCHOR_612_PAD_MAP, ANCHOR_612_PAD_MAP_PATCHED, "show_map pad line")
     # 3) smaps 记账辅助
     src = replace_once(src, ANCHOR_HELPERS, SMAP + "\n" + ANCHOR_HELPERS, "show_smap definition")
-    # 4) smaps 调用点
-    src = replace_once(src, ANCHOR_SMAP, ANCHOR_SMAP_PATCHED, "smap_gather_stats/show_map_vma")
-    # 5) smaps 头部（6.12 不再打印 Name:，只换头部）
-    src = replace_once(src, ANCHOR_612_SMAP_HEADER, SMAPS_HEADER_612_PATCHED, "smaps header")
-    # 6) smaps_rollup：主循环必需，放锁重试的两条分支可选
+    # 4) smaps：记账修正 + 头部（整段替换）
+    src = replace_once(src, ANCHOR_612_SMAP_BLOCK, ANCHOR_612_SMAP_BLOCK_PATCHED,
+                       "show_smap gather/header")
+    src = replace_optional(src, ANCHOR_612_PAD_SMAP, ANCHOR_612_PAD_SMAP_PATCHED,
+                           "show_smap pad block")
+    # 5) smaps_rollup：主循环必需，放锁重试的两条分支可选
     src = replace_once(src, ANCHOR_612_ROLLUP_MAIN, ANCHOR_612_ROLLUP_MAIN_PATCHED,
                        "smaps_rollup main loop")
     src = replace_optional(src, ANCHOR_612_ROLLUP_RETRY, ANCHOR_612_ROLLUP_RETRY_PATCHED,
                            "smaps_rollup retry (full)")
     src = replace_optional(src, ANCHOR_612_ROLLUP_PARTIAL, ANCHOR_612_ROLLUP_PARTIAL_PATCHED,
                            "smaps_rollup retry (partial)")
-    # 7) pagemap：PTE 路径 + THP 路径
+    # 6) pagemap：PTE 路径 + THP 路径
     src = replace_once(src, ANCHOR_612_PAGEMAP, PAGEMAP_612_PATCHED, "pagemap PM_FILE")
     src = replace_optional(src, ANCHOR_612_THP, THP_612_PATCHED, "pagemap THP PM_FILE")
     src = replace_optional(src, ANCHOR_VMFLAGS, ANCHOR_VMFLAGS_PATCHED, "smaps VmFlags")
