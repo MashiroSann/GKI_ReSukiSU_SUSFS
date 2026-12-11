@@ -959,7 +959,6 @@ jobs:
       # 我们编成 =m 时设备上既没有 rfkill.ko 也没有 arc4.ko，Wi-Fi 驱动链会
       # 在 insmod 时因 Unknown symbol 断裂（cfg80211 → mac80211 → qca_cld3_*）。
       - name: 强制内建 vendor 依赖符号
-        if: inputs.clean_build != true
         working-directory: ${{ env.KERNEL_ROOT }}/common
         run: |
           set -euo pipefail
