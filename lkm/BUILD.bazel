@@ -1,0 +1,17 @@
+# SPDX-License-Identifier: GPL-2.0
+#
+# 通过 kleaf 的 DDK 机制编译 hmt.ko。
+# 不进内核 Image，产物是独立可加载模块。
+#
+load("//build/kernel/kleaf:kernel.bzl", "ddk_module")
+
+ddk_module(
+    name = "hmt",
+    srcs = glob([
+        "*.c",
+        "*.h",
+    ]),
+    out = "hmt.ko",
+    kernel_build = "//common:kernel_aarch64",
+    visibility = ["//visibility:public"],
+)

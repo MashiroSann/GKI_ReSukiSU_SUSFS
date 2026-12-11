@@ -1,0 +1,163 @@
+name: Build SUSFS + HMT KSU Module
+
+# 一次编译两个可加载模块并打成单个 KSU 模块：
+#   lib/susfs_guard_lkm-android16-6.12.ko  —— inforcqb/susfs4ksu-for-lkm（源码编译）
+#   lib/hmt.ko                             —— 本仓库 lkm/（hide_memory_traces）
+#
+# 构建环境用上游 SUSFS LKM 自己的 CI 镜像 ghcr.io/ylarod/ddk-min，
+# 里面已备好 prepared kernel tree（Makefile + generated headers + Module.symvers），
+# 两个模块都用 make -C $KDIR M=... 编译，不必自己同步 GKI 源码。
+#
+# 与 build.yml / main.yml 完全独立：5.10 的源码内建路径不受影响。
+
+on:
+  workflow_dispatch:
+    inputs:
+      susfs_ref:
+        description: "SUSFS LKM 引用（tag 或 commit，留空用默认 tag）"
+        type: string
+        default: "v2.4.0-r7"
+
+permissions:
+  contents: read
+
+env:
+  KMI: android16-6.12
+
+jobs:
+  build:
+    name: susfs-hmt-lkm (android16-6.12)
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+
+    container:
+      image: ghcr.io/ylarod/ddk-min:android16-6.12-20260828@sha256:fd3ec5cc71d7f2716212e9df8d5674a9afe68fb769282fcac87b83f207f949ee
+      options: --user root
+
+    steps:
+      - name: 检出本仓库
+        uses: actions/checkout@v6
+
+      - name: 探测 DDK 内核树
+        run: |
+          set -euo pipefail
+          echo "--- /opt/ddk ---"
+          ls -d /opt/ddk/* 2>/dev/null || true
+          KDIR=""
+          for d in "/opt/ddk/kdir/${KMI}" "/opt/ddk/src/${KMI}" /opt/ddk/kdir/* /opt/ddk/src/*; do
+            if [ -f "$d/Makefile" ]; then KDIR="$d"; break; fi
+          done
+          if [ -z "$KDIR" ]; then
+            echo "::error::镜像里没有 prepared kernel tree"
+            exit 1
+          fi
+          echo "KDIR=$KDIR" >> "$GITHUB_ENV"
+          echo "KDIR = $KDIR"
+          grep -m1 '^VERSION' "$KDIR/Makefile" || true
+          grep -m1 '^PATCHLEVEL' "$KDIR/Makefile" || true
+          grep -m1 '^SUBLEVEL' "$KDIR/Makefile" || true
+
+      - name: 获取 SUSFS LKM 源码
+        run: |
+          set -euo pipefail
+          REF="${{ inputs.susfs_ref }}"
+          URL=https://github.com/inforcqb/susfs4ksu-for-lkm.git
+          if [ -n "$REF" ] && git clone --depth 1 --branch "$REF" "$URL" "$GITHUB_WORKSPACE/susfs" 2>/dev/null; then
+            echo "cloned ref: $REF"
+          else
+            git clone --depth 1 "$URL" "$GITHUB_WORKSPACE/susfs"
+            echo "cloned default branch"
+          fi
+          git -C "$GITHUB_WORKSPACE/susfs" log --oneline -1
+
+      - name: 编译 susfs_guard_lkm.ko
+        working-directory: ${{ github.workspace }}/susfs
+        run: |
+          set -euo pipefail
+          make -C "$KDIR" M="$PWD/kernel" ARCH=arm64 CC=clang LLVM=1 LLVM_IAS=1 \
+            modules -j"$(nproc)" 2>&1 | tail -50
+          test -s kernel/susfs_guard_lkm.ko
+          ls -l kernel/susfs_guard_lkm.ko
+
+      - name: 准备 hmt 源码树
+        run: |
+          set -euo pipefail
+          B="$GITHUB_WORKSPACE/hmtbuild"
+          rm -rf "$B" && mkdir -p "$B"
+          cp "$GITHUB_WORKSPACE"/lkm/src/*.c "$B/"
+          cp "$GITHUB_WORKSPACE"/lkm/src/*.h "$B/"
+          cp "$GITHUB_WORKSPACE/lkm/Kbuild" "$B/Makefile"
+          ls -l "$B"
+
+      - name: 编译 hmt.ko
+        working-directory: ${{ github.workspace }}/hmtbuild
+        run: |
+          set -euo pipefail
+          make -C "$KDIR" M="$PWD" ARCH=arm64 CC=clang LLVM=1 LLVM_IAS=1 \
+            modules -j"$(nproc)" 2>&1 | tail -60
+          test -s hmt.ko
+          ls -l hmt.ko
+
+      - name: 组装 KSU 模块
+        run: |
+          set -euo pipefail
+          OUT="$GITHUB_WORKSPACE/out/module"
+          rm -rf "$GITHUB_WORKSPACE/out"
+          mkdir -p "$OUT/lib"
+
+          for f in load.sh kmi.sh early-dispatch.sh uninstall.sh customize.sh; do
+            if [ -f "$GITHUB_WORKSPACE/susfs/module/$f" ]; then
+              cp "$GITHUB_WORKSPACE/susfs/module/$f" "$OUT/"
+            fi
+          done
+
+          cp "$GITHUB_WORKSPACE/susfs/kernel/susfs_guard_lkm.ko" \
+             "$OUT/lib/susfs_guard_lkm-${KMI}.ko"
+          cp "$GITHUB_WORKSPACE/hmtbuild/hmt.ko" "$OUT/lib/hmt.ko"
+          cp "$GITHUB_WORKSPACE/lkm/module/hmt-load.sh" "$OUT/hmt-load.sh"
+          chmod 755 "$OUT"/*.sh 2>/dev/null || true
+          chmod 644 "$OUT"/lib/*.ko
+          ls -lR "$OUT"
+
+      - name: 写入 module.prop 与加载顺序
+        run: |
+          set -euo pipefail
+          OUT="$GITHUB_WORKSPACE/out/module"
+
+          printf '%s\n' \
+            'id=susfs_hmt_lkm' \
+            'name=SUSFS + HMT (LKM)' \
+            "version=v1.0.0-${KMI}" \
+            'versionCode=1000' \
+            'author=hmt' \
+            'description=SUSFS Guard LKM 与 hide_memory_traces LKM 合并包；两者均为可加载模块，不改内核 Image，SUSFS 先加载、HMT 后加载。' \
+            > "$OUT/module.prop"
+
+          printf '%s\n' \
+            '#!/system/bin/sh' \
+            'MODDIR=${0%/*}' \
+            '[ -f "$MODDIR/load.sh" ] && /system/bin/sh "$MODDIR/load.sh"' \
+            '[ -f "$MODDIR/hmt-load.sh" ] && /system/bin/sh "$MODDIR/hmt-load.sh"' \
+            'exit 0' \
+            > "$OUT/post-fs-data.sh"
+          chmod 755 "$OUT/post-fs-data.sh"
+
+          echo "--- module.prop ---"; cat "$OUT/module.prop"
+          echo "--- post-fs-data.sh ---"; cat "$OUT/post-fs-data.sh"
+
+      - name: 打包
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE/out"
+          ZIP="$GITHUB_WORKSPACE/susfs-hmt-lkm-${KMI}.zip"
+          rm -f "$ZIP"
+          zip -r "$ZIP" module
+          unzip -l "$ZIP"
+
+      - name: 上传产物
+        uses: actions/upload-artifact@v6
+        with:
+          name: susfs-hmt-lkm-android16-6.12
+          path: susfs-hmt-lkm-*.zip
+          if-no-files-found: error
+          compression-level: 6
