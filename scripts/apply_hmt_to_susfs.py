@@ -19,11 +19,13 @@ import sys
 MARK = "HMT"
 
 # --- 1. Makefile：追加编译单元 -------------------------------------------
-MK_ANCHOR = "obj-m += susfs_guard_lkm.o"
+# 注意：必须插在 susfs_guard_lkm-objs := ... 那个多行赋值之后。
+# 若插在 obj-m 之后、:= 之前，会被后面的 := 整体覆盖，hmt_glue.o 根本不参与编译
+# （第一次构建就踩了这个坑：ko 里 hmt_* 全是 U）。
+MK_ANCHOR = "HooKern/hk_inline.o"
 MK_ADD = """
-# hide_memory_traces glue (HMT)
-susfs_guard_lkm-objs += hmt_glue.o
-"""
+# hide_memory_traces glue (HMT) —— 必须在上面所有 objs 赋值之后
+susfs_guard_lkm-objs += hmt_glue.o"""
 
 # --- 2. sus_map.c：include -----------------------------------------------
 INC_ANCHOR = '#include "susfs_fp_hook.h"'
