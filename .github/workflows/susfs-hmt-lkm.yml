@@ -103,7 +103,7 @@ jobs:
           set -euo pipefail
           OUT="$GITHUB_WORKSPACE/out/module"
           rm -rf "$GITHUB_WORKSPACE/out"
-          mkdir -p "$OUT/lib"
+          mkdir -p "$OUT/lib" "$OUT/bin"
 
           for f in load.sh kmi.sh early-dispatch.sh uninstall.sh customize.sh; do
             if [ -f "$GITHUB_WORKSPACE/susfs/module/$f" ]; then
@@ -115,7 +115,22 @@ jobs:
              "$OUT/lib/susfs_guard_lkm-${KMI}.ko"
           cp "$GITHUB_WORKSPACE/hmtbuild/hmt.ko" "$OUT/lib/hmt.ko"
           cp "$GITHUB_WORKSPACE/lkm/module/hmt-load.sh" "$OUT/hmt-load.sh"
-          chmod 755 "$OUT"/*.sh 2>/dev/null || true
+
+          # load.sh 不用内核 insmod，而是调 bin/susfs_insmod（它的 userspace
+          # 加载器，负责 -p probe map 与 expose_proc=1 传参）。缺这个文件模块
+          # 根本加载不起来，所以必须随包提供。
+          REF="${{ inputs.susfs_ref }}"
+          URL="https://github.com/inforcqb/susfs4ksu-for-lkm/releases/download/${REF}/susfs_insmod"
+          echo "下载加载器: $URL"
+          if command -v curl >/dev/null 2>&1; then
+            curl -fsSL --retry 3 -o "$OUT/bin/susfs_insmod" "$URL"
+          else
+            python3 -c "import sys,urllib.request; urllib.request.urlretrieve(sys.argv[1], sys.argv[2])" \
+              "$URL" "$OUT/bin/susfs_insmod"
+          fi
+          test -s "$OUT/bin/susfs_insmod"
+
+          chmod 755 "$OUT"/*.sh "$OUT/bin/susfs_insmod" 2>/dev/null || true
           chmod 644 "$OUT"/lib/*.ko
           ls -lR "$OUT"
 
@@ -125,7 +140,7 @@ jobs:
           OUT="$GITHUB_WORKSPACE/out/module"
 
           printf '%s\n' \
-            'id=susfs_hmt_lkm' \
+            'id=susfs_guard_lkm' \
             'name=SUSFS + HMT (LKM)' \
             "version=v1.0.0-${KMI}" \
             'versionCode=1000' \
