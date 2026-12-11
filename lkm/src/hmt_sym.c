@@ -55,51 +55,29 @@ static void *sym(const char *name)
 
 int hmt_ro_write(void *dst, const void *src, size_t len)
 {
-	unsigned long start = (unsigned long)dst;
-
 	/*
-	 * .rodata 位于内核镜像区（KIMAGE_VADDR），既不在 linear map 也不在
-	 * 模块区，所以：
-	 *   - set_memory_rw() 被 change_memory_common() 拒（只收 core text）-> -EINVAL
-	 *   - virt_to_page()/vmap() 拿到的 page 无效（实测 vmap 直接失败并 dump 栈）
+	 * 【已停用】
 	 *
-	 * 正确路径：__pa_symbol() 把镜像虚拟地址转成物理地址（它才认 KIMAGE 区，
-	 * 普通 __pa() 明确不适用于镜像地址），再用 __va() 取 linear map 的别名 ——
-	 * 那一页是 PAGE_KERNEL，可写。arm64 D-cache 是 PIPT，别名写完无需刷 cache；
-	 * .rodata 不可执行，也无需 I-cache 同步。
+	 * arm64 上改内核 .rodata 的三条路全部走不通，实测记录：
+	 *
+	 *   1) set_memory_rw(addr,1)                      -> -EINVAL
+	 *      change_memory_common() 只接受 core kernel text 区间。
+	 *
+	 *   2) virt_to_page() + vmap(PAGE_KERNEL)         -> vmap 失败并 dump 内核栈
+	 *      .rodata 位于 KIMAGE_VADDR 区，不在 linear map，
+	 *      virt_to_page() 拿到的 page 无效。
+	 *
+	 *   3) __pa_symbol() + __va() 的 linear map 别名   -> 写入触发 fault
+	 *      STRICT_KERNEL_RWX 下该别名页同样被标为只读。
+	 *      这一条直接把设备写进了无法开机的状态。
+	 *
+	 * 正确路径只有改 .text 的函数入口（aarch64_insn_patch_text 走 fixmap），
+	 * 并用 __vmalloc_node_range + set_memory_x 分配 trampoline。
+	 * 在把那条路完整实现并离线验证通过之前，这里一律拒绝写入 ——
+	 * 宁可模块加载失败，也不能再碰内核内存。
 	 */
-	if (hmt_stext && hmt_end && start >= hmt_stext && start < hmt_end) {
-		u8 *alias = (u8 *)__va(__pa_symbol(start));
-
-		memcpy(alias, src, len);
-		return 0;
-	}
-
-	/* 非镜像地址（理论上不会走到）：退回 set_memory_rw */
-	if (!hmt_set_memory_rw || !hmt_set_memory_ro)
-		return -EOPNOTSUPP;
-
-	{
-		unsigned long page_start = start & PAGE_MASK;
-		unsigned long page_end = PAGE_ALIGN(start + len);
-		int npages = (page_end - page_start) >> PAGE_SHIFT;
-		int ret;
-
-		ret = hmt_set_memory_rw(page_start, npages);
-		if (ret) {
-			hmt_err("set_memory_rw(%lx,%d) failed: %d\n",
-				page_start, npages, ret);
-			return ret;
-		}
-
-		memcpy(dst, src, len);
-
-		ret = hmt_set_memory_ro(page_start, npages);
-		if (ret)
-			hmt_err("set_memory_ro(%lx,%d) failed: %d\n",
-				page_start, npages, ret);
-		return ret;
-	}
+	hmt_err("hmt_ro_write disabled (rodata patching unsupported on arm64)\n");
+	return -EOPNOTSUPP;
 }
 
 int hmt_resolve_syms(void)
