@@ -34,6 +34,7 @@
 #include <linux/kprobes.h>
 #include <linux/set_memory.h>
 #include <linux/huge_mm.h>
+#include <linux/pagemap.h>
 #include <linux/pkeys.h>
 #include <linux/version.h>
 
