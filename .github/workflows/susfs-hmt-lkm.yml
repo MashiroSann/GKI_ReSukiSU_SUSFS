@@ -1,12 +1,16 @@
-name: Build SUSFS + HMT KSU Module
+name: Build SUSFS+HMT KSU Module
 
-# 一次编译两个可加载模块并打成单个 KSU 模块：
-#   lib/susfs_guard_lkm-android16-6.12.ko  —— inforcqb/susfs4ksu-for-lkm（源码编译）
-#   lib/hmt.ko                             —— 本仓库 lkm/（hide_memory_traces）
+# 产物是单个 susfs_guard_lkm.ko —— HMT 的逻辑已经编进 SUSFS 源码里，
+# 不再是两个独立模块。
+#
+# 为什么这样做：SUSFS 的中心层已经用 TABLE 后端（ksu_patch_text）替换了
+# proc_pid_maps_op->show / proc_pid_smaps_op->show 并保存原函数指针。
+# 我们只要在它的两个 wrapper 里插一层判定，就复用了整套已验证的机制，
+# 不必自己解决「arm64 上怎么改 .rodata」——那条路的三次尝试都以失败告终
+# （set_memory_rw 拒绝、vmap 拿到无效 page、__pa_symbol 别名页只读）。
 #
 # 构建环境用上游 SUSFS LKM 自己的 CI 镜像 ghcr.io/ylarod/ddk-min，
-# 里面已备好 prepared kernel tree（Makefile + generated headers + Module.symvers），
-# 两个模块都用 make -C $KDIR M=... 编译，不必自己同步 GKI 源码。
+# 里面已备好 prepared kernel tree。
 #
 # 与 build.yml / main.yml 完全独立：5.10 的源码内建路径不受影响。
 
@@ -26,7 +30,7 @@ env:
 
 jobs:
   build:
-    name: susfs-hmt-lkm (android16-6.12)
+    name: susfs+hmt (android16-6.12)
     runs-on: ubuntu-latest
     timeout-minutes: 120
 
@@ -41,8 +45,6 @@ jobs:
       - name: 探测 DDK 内核树
         run: |
           set -euo pipefail
-          echo "--- /opt/ddk ---"
-          ls -d /opt/ddk/* 2>/dev/null || true
           KDIR=""
           for d in "/opt/ddk/kdir/${KMI}" "/opt/ddk/src/${KMI}" /opt/ddk/kdir/* /opt/ddk/src/*; do
             if [ -f "$d/Makefile" ]; then KDIR="$d"; break; fi
@@ -70,33 +72,23 @@ jobs:
           fi
           git -C "$GITHUB_WORKSPACE/susfs" log --oneline -1
 
-      - name: 编译 susfs_guard_lkm.ko
+      - name: 注入 hide_memory_traces
+        run: |
+          set -euo pipefail
+          python3 "$GITHUB_WORKSPACE/scripts/apply_hmt_to_susfs.py" \
+            "$GITHUB_WORKSPACE/susfs" \
+            "$GITHUB_WORKSPACE/lkm/susfs_glue"
+          echo "--- 注入后的 wrapper ---"
+          grep -A 10 'HMT:BEGIN (maps)' "$GITHUB_WORKSPACE/susfs/kernel/sus_map.c"
+
+      - name: 编译 susfs_guard_lkm.ko（含 HMT）
         working-directory: ${{ github.workspace }}/susfs
         run: |
           set -euo pipefail
           make -C "$KDIR" M="$PWD/kernel" ARCH=arm64 CC=clang LLVM=1 LLVM_IAS=1 \
-            modules -j"$(nproc)" 2>&1 | tail -50
+            modules -j"$(nproc)" 2>&1 | tail -60
           test -s kernel/susfs_guard_lkm.ko
           ls -l kernel/susfs_guard_lkm.ko
-
-      - name: 准备 hmt 源码树
-        run: |
-          set -euo pipefail
-          B="$GITHUB_WORKSPACE/hmtbuild"
-          rm -rf "$B" && mkdir -p "$B"
-          cp "$GITHUB_WORKSPACE"/lkm/src/*.c "$B/"
-          cp "$GITHUB_WORKSPACE"/lkm/src/*.h "$B/"
-          cp "$GITHUB_WORKSPACE/lkm/Kbuild" "$B/Makefile"
-          ls -l "$B"
-
-      - name: 编译 hmt.ko
-        working-directory: ${{ github.workspace }}/hmtbuild
-        run: |
-          set -euo pipefail
-          make -C "$KDIR" M="$PWD" ARCH=arm64 CC=clang LLVM=1 LLVM_IAS=1 \
-            modules -j"$(nproc)" 2>&1 | tail -60
-          test -s hmt.ko
-          ls -l hmt.ko
 
       - name: 组装 KSU 模块
         run: |
@@ -113,22 +105,17 @@ jobs:
 
           cp "$GITHUB_WORKSPACE/susfs/kernel/susfs_guard_lkm.ko" \
              "$OUT/lib/susfs_guard_lkm-${KMI}.ko"
-          cp "$GITHUB_WORKSPACE/hmtbuild/hmt.ko" "$OUT/lib/hmt.ko"
-          cp "$GITHUB_WORKSPACE/lkm/module/hmt-load.sh" "$OUT/hmt-load.sh"
 
-          # kmi.sh 的 select_kmi() 从 $MODDIR/kmis 读 KMI 清单（每行一个），
-          # 上游由 tools/pack_module.py 生成。缺这个文件会直接走到
-          # "❌ KMI detection failed: no packaged .ko for kernel ..." 而不加载。
-          # 本包只含一个 KMI，同时写 kmi_override 让它跳过自动检测。
+          # kmi.sh 的 select_kmi() 从 $MODDIR/kmis 读清单，缺了会直接判定失败
           printf '%s\n' "${KMI}" > "$OUT/kmis"
           printf '%s\n' "${KMI}" > "$OUT/kmi_override"
 
-          # load.sh 不用内核 insmod，而是调 bin/susfs_insmod（它的 userspace
-          # 加载器，负责 -p probe map 与 expose_proc=1 传参）。缺这个文件模块
-          # 根本加载不起来，所以必须随包提供。
+          # load.sh 用 bin/susfs_insmod 而不是内核 insmod：DDK 镜像编出的模块
+          # vermagic 是 6.12.76-4k，与原厂 6.12.69-android16 不匹配，且
+          # CONFIG_MODULE_FORCE_LOAD=n。该加载器会在 init_module 失败后从内核
+          # 日志取内核要求的 vermagic 字符串，原地改写 .modinfo 再重试。
           REF="${{ inputs.susfs_ref }}"
           URL="https://github.com/inforcqb/susfs4ksu-for-lkm/releases/download/${REF}/susfs_insmod"
-          echo "下载加载器: $URL"
           if command -v curl >/dev/null 2>&1; then
             curl -fsSL --retry 3 -o "$OUT/bin/susfs_insmod" "$URL"
           else
@@ -141,7 +128,7 @@ jobs:
           chmod 644 "$OUT"/lib/*.ko
           ls -lR "$OUT"
 
-      - name: 写入 module.prop 与加载顺序
+      - name: 写入 module.prop 与 post-fs-data
         run: |
           set -euo pipefail
           OUT="$GITHUB_WORKSPACE/out/module"
@@ -149,10 +136,10 @@ jobs:
           printf '%s\n' \
             'id=susfs_guard_lkm' \
             'name=SUSFS + HMT (LKM)' \
-            "version=v1.0.0-${KMI}" \
-            'versionCode=1000' \
+            "version=v1.1.0-${KMI}" \
+            'versionCode=1100' \
             'author=hmt' \
-            'description=SUSFS Guard LKM 与 hide_memory_traces LKM 合并包；两者均为可加载模块，不改内核 Image，SUSFS 先加载、HMT 后加载。' \
+            'description=SUSFS Guard LKM，内置 hide_memory_traces（hmt_enabled 模块参数，默认开）。不改内核 Image。' \
             > "$OUT/module.prop"
 
           printf '%s\n' \
@@ -162,12 +149,9 @@ jobs:
             '{' \
             '  echo "=== load attempt $(date) ==="' \
             '  echo "kernel: $(cat /proc/version 2>/dev/null)"' \
-            '  echo "--- susfs ---"' \
             '  [ -f "$MODDIR/load.sh" ] && /system/bin/sh "$MODDIR/load.sh" 2>&1' \
-            '  echo "--- hmt ---"' \
-            '  [ -f "$MODDIR/hmt-load.sh" ] && /system/bin/sh "$MODDIR/hmt-load.sh" 2>&1' \
-            '  echo "--- loaded modules ---"' \
-            '  lsmod 2>/dev/null | grep -E "susfs_guard_lkm|^hmt " || echo "(none)"' \
+            '  echo "--- loaded ---"' \
+            '  lsmod 2>/dev/null | grep -E "susfs_guard_lkm" || echo "(none)"' \
             '} > "$LOG" 2>&1' \
             'exit 0' \
             > "$OUT/post-fs-data.sh"
@@ -179,7 +163,6 @@ jobs:
       - name: 打包
         run: |
           set -euo pipefail
-          # 不传 top_dir：KSU/Magisk 要求 zip 根目录直接是 module.prop
           python3 "$GITHUB_WORKSPACE/scripts/pack_ksu_module.py" \
             "$GITHUB_WORKSPACE/out/module" \
             "$GITHUB_WORKSPACE/susfs-hmt-lkm-${KMI}.zip"
@@ -187,7 +170,7 @@ jobs:
       - name: 上传产物
         uses: actions/upload-artifact@v6
         with:
-          name: susfs-hmt-lkm-android16-6.12
+          name: susfs-hmt-lkm-${{ env.KMI }}
           path: susfs-hmt-lkm-*.zip
           if-no-files-found: error
           compression-level: 6

@@ -1,6 +1,0 @@
-id=hmt_lkm
-name=hide_memory_traces (LKM)
-version=v1.0.0
-versionCode=100
-author=hmt
-description=procfs 内存视图伪装：匿名可执行段呈现为 ART jit-cache。可加载模块形态，不修改内核 Image。
