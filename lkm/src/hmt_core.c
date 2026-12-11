@@ -84,7 +84,7 @@ unsigned long hmt_fake_ino(const struct vm_area_struct *vma)
 }
 
 /* pagemap：宣告为文件页，比对型检测器据该位整页跳过 */
-bool hmt_report_file(const struct vm_area_struct *vma)
+bool __maybe_unused hmt_report_file(const struct vm_area_struct *vma)
 {
 	return hmt_is_code_vma(vma) || hmt_fake_memfd(vma);
 }
@@ -97,16 +97,13 @@ void hmt_show_fake_memfd(struct seq_file *m, const struct vm_area_struct *vma)
 {
 	vm_flags_t flags = (vma->vm_flags & ~(VM_EXEC | VM_MAYEXEC)) | VM_MAYSHARE;
 
-	if (!hmt_sym.show_vma_header_prefix) {
-		seq_printf(m, "%08lx-%08lx rw-s 00000000 00:01 %08lx /memfd:jit-cache\n",
-			   vma->vm_start, vma->vm_end, hmt_fake_ino(vma));
-		return;
-	}
-
 	hmt_sym.show_vma_header_prefix(m, vma->vm_start, vma->vm_end, flags,
 				       HMT_WBUF_PGOFF, MKDEV(0, 1),
 				       hmt_fake_ino(vma));
-	seq_pad(m, ' ');
+	if (hmt_sym.seq_pad)
+		hmt_sym.seq_pad(m, ' ');
+	else
+		seq_putc(m, ' ');
 	seq_puts(m, "/memfd:jit-cache");
 	seq_putc(m, '\n');
 }
@@ -159,7 +156,7 @@ void hmt_adjust_smap(struct vm_area_struct *vma, struct hmt_mss *mss)
  * smaps_rollup 逐 VMA 累加到同一个 mss，不能对总量调用 hmt_adjust_smap
  * （那样会按最后一段的属性调整全部累计值）。这里用累加前后差值做增量修正。
  */
-void hmt_adjust_delta(struct vm_area_struct *vma, struct hmt_mss *mss,
+void __maybe_unused hmt_adjust_delta(struct vm_area_struct *vma, struct hmt_mss *mss,
 		      const struct hmt_mss *before)
 {
 	unsigned long d;

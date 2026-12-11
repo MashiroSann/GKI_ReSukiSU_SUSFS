@@ -4,13 +4,17 @@
  *
  * 把原先编译进 fs/proc/task_mmu.c 的 procfs 视图补丁搬到可加载模块：
  *   - 不修改内核源码，不随 Image 分发
- *   - 通过替换 proc 的 file_operations 挂钩，运行时启用/停用
+ *   - 只改 seq_operations->show 这个数据指针，不换 file_operations.open
+ *
+ * 为什么改数据而不是换 open：
+ *   pid_maps_open()/pid_smaps_open() 内部都走 do_maps_open() -> proc_maps_open()，
+ *   而 do_maps_open 是 static 且被 inline 掉了（kallsyms 里查不到）；
+ *   但 proc_maps_open 会把传入的 ops 指针原样存进 seq_file->op，
+ *   所以直接替换 proc_pid_maps_op.show / proc_pid_smaps_op.show 即可全局生效。
  *
  * 目标形态（与源码版一致）：
  *   maps     匿名可执行段 ->  rw-s 00000000 00:01 <jit-cache ino> /memfd:jit-cache
  *   smaps    Anonymous/dirty 记账迁移为 clean，VmFlags 同步
- *   rollup   三处累加点同步扣减，SUS_MAP 映射不参与统计
- *   pagemap  PM_FILE 位置位
  */
 #ifndef _HMT_LKM_H
 #define _HMT_LKM_H
@@ -22,7 +26,6 @@
 #include <linux/mm_types.h>
 #include <linux/fs.h>
 #include <linux/seq_file.h>
-#include <linux/proc_fs.h>
 #include <linux/slab.h>
 #include <linux/dcache.h>
 #include <linux/mount.h>
@@ -33,10 +36,8 @@
 #include <linux/huge_mm.h>
 #include <linux/pkeys.h>
 #include <linux/version.h>
-#include <linux/rmap.h>
-#include <linux/swap.h>
 
-#define HMT_VERSION		"1.0.0"
+#define HMT_VERSION		"1.0.1"
 #define HMT_TAG			"[hmt-lkm] "
 
 #define hmt_info(fmt, ...)	pr_info(HMT_TAG fmt, ##__VA_ARGS__)
@@ -81,25 +82,21 @@ struct hmt_mss {
 	u64 swap_pss;
 };
 
-/* 运行时解析到的内核符号 */
+/* 运行时解析到的内核符号（全部走 kallsyms，不依赖 EXPORT） */
 struct hmt_syms {
-	int (*do_maps_open)(struct inode *inode, struct file *file,
-			    const struct seq_operations *ops);
 	void (*smap_gather_stats)(struct vm_area_struct *vma,
 				  struct hmt_mss *mss, unsigned long last_vma_end);
 	void (*__show_smap)(struct seq_file *m, const struct hmt_mss *mss,
-			    bool show_prot_none);
+			    bool rollup_mode);
 	void (*show_vma_header_prefix)(struct seq_file *m, unsigned long start,
 				       unsigned long end, vm_flags_t flags,
 				       unsigned long pgoff, dev_t dev,
 				       unsigned long ino);
-	struct mm_struct *(*proc_mem_open)(struct inode *inode, unsigned int mode);
-	void (*mmdrop)(struct mm_struct *mm);
-	struct file_operations *maps_ops;
-	struct file_operations *smaps_ops;
-	struct file_operations *rollup_ops;
-	const struct seq_operations *maps_seq;
-	const struct seq_operations *smaps_seq;
+	void (*seq_pad)(struct seq_file *m, char c);
+	unsigned long (*thp_orders)(struct vm_area_struct *vma, vm_flags_t flags,
+				    unsigned int tva_flags, unsigned long orders);
+	struct seq_operations *maps_seq;
+	struct seq_operations *smaps_seq;
 };
 
 extern struct hmt_syms hmt_sym;
@@ -117,8 +114,6 @@ bool hmt_sus_map_vma(const struct vm_area_struct *vma);
 unsigned long hmt_fake_ino(const struct vm_area_struct *vma);
 void hmt_show_fake_memfd(struct seq_file *m, const struct vm_area_struct *vma);
 void hmt_adjust_smap(struct vm_area_struct *vma, struct hmt_mss *mss);
-void hmt_adjust_delta(struct vm_area_struct *vma, struct hmt_mss *mss,
-		      const struct hmt_mss *before);
 
 /* hmt_hooks.c */
 int hmt_install_hooks(void);

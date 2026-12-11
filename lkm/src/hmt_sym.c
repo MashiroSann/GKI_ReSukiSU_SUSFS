@@ -3,8 +3,8 @@
  * 符号解析与只读数据改写。
  *
  * kallsyms_lookup_name() 从 5.7 起不再导出，这里用 kprobe 反查它的地址，
- * 再借它解析其余符号。所有目标符号都是 static 或 const，
- * 依赖 CONFIG_KALLSYMS_ALL=y（GKI 6.12 默认开启）。
+ * 再借它把其余符号全部解析出来 —— 注意这些目标大多既没 EXPORT_SYMBOL、
+ * 也不在 __ksymtab 里，只能走 kallsyms。
  */
 #include "hmt.h"
 
@@ -36,19 +36,18 @@ static int hmt_bootstrap(void)
 	return 0;
 }
 
-static void *sym(const char *name)
-{
-	unsigned long a = hmt_kln(name);
-
-	if (!a)
-		hmt_err("symbol not found: %s\n", name);
-	return (void *)a;
-}
-
-/* 供 hooks 查询额外符号；找不到返回 NULL，调用方自行降级 */
 void *hmt_lookup(const char *name)
 {
 	return (void *)hmt_kln(name);
+}
+
+static void *sym(const char *name)
+{
+	void *a = hmt_lookup(name);
+
+	if (!a)
+		hmt_err("symbol not found: %s\n", name);
+	return a;
 }
 
 int hmt_ro_write(void *dst, const void *src, size_t len)
@@ -92,25 +91,31 @@ int hmt_resolve_syms(void)
 		return -ENOENT;
 	}
 
-	hmt_sym.do_maps_open = sym("do_maps_open");
 	hmt_sym.smap_gather_stats = sym("smap_gather_stats");
 	hmt_sym.__show_smap = sym("__show_smap");
 	hmt_sym.show_vma_header_prefix = sym("show_vma_header_prefix");
-	hmt_sym.proc_mem_open = sym("proc_mem_open");
-	hmt_sym.mmdrop = sym("mmdrop");
+	hmt_sym.seq_pad = sym("seq_pad");
+	hmt_sym.thp_orders = sym("__thp_vma_allowable_orders");
 
-	hmt_sym.maps_ops = sym("proc_pid_maps_operations");
-	hmt_sym.smaps_ops = sym("proc_pid_smaps_operations");
-	hmt_sym.rollup_ops = sym("proc_pid_smaps_rollup_operations");
 	hmt_sym.maps_seq = sym("proc_pid_maps_op");
 	hmt_sym.smaps_seq = sym("proc_pid_smaps_op");
 
-	if (!hmt_sym.do_maps_open || !hmt_sym.smaps_seq || !hmt_sym.rollup_ops) {
-		hmt_err("core symbols missing, refusing to install hooks\n");
+	if (!hmt_sym.maps_seq || !hmt_sym.smaps_seq) {
+		hmt_err("proc maps seq_operations not found, refusing to hook\n");
 		return -ENOENT;
 	}
+	if (!hmt_sym.smap_gather_stats || !hmt_sym.__show_smap ||
+	    !hmt_sym.show_vma_header_prefix) {
+		hmt_err("task_mmu helpers missing, refusing to hook\n");
+		return -ENOENT;
+	}
+	/* seq_pad 缺失不影响正确性，只是排版退化，这里只告警 */
+	if (!hmt_sym.seq_pad)
+		hmt_err("seq_pad not found; falling back to single space\n");
+	if (!hmt_sym.thp_orders)
+		hmt_err("__thp_vma_allowable_orders not found; THPeligible will be 0\n");
 
-	hmt_info("symbols resolved (maps_ops=%px smaps_ops=%px rollup_ops=%px)\n",
-		 hmt_sym.maps_ops, hmt_sym.smaps_ops, hmt_sym.rollup_ops);
+	hmt_info("symbols resolved: maps_seq=%px smaps_seq=%px\n",
+		 hmt_sym.maps_seq, hmt_sym.smaps_seq);
 	return 0;
 }
