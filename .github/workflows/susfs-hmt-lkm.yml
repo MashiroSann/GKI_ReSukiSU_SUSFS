@@ -163,10 +163,10 @@ jobs:
       - name: 打包
         run: |
           set -euo pipefail
+          # 不传 top_dir：KSU/Magisk 要求 zip 根目录直接是 module.prop
           python3 "$GITHUB_WORKSPACE/scripts/pack_ksu_module.py" \
             "$GITHUB_WORKSPACE/out/module" \
-            "$GITHUB_WORKSPACE/susfs-hmt-lkm-${KMI}.zip" \
-            module
+            "$GITHUB_WORKSPACE/susfs-hmt-lkm-${KMI}.zip"
 
       - name: 上传产物
         uses: actions/upload-artifact@v6
