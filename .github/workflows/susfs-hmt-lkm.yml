@@ -116,6 +116,13 @@ jobs:
           cp "$GITHUB_WORKSPACE/hmtbuild/hmt.ko" "$OUT/lib/hmt.ko"
           cp "$GITHUB_WORKSPACE/lkm/module/hmt-load.sh" "$OUT/hmt-load.sh"
 
+          # kmi.sh 的 select_kmi() 从 $MODDIR/kmis 读 KMI 清单（每行一个），
+          # 上游由 tools/pack_module.py 生成。缺这个文件会直接走到
+          # "❌ KMI detection failed: no packaged .ko for kernel ..." 而不加载。
+          # 本包只含一个 KMI，同时写 kmi_override 让它跳过自动检测。
+          printf '%s\n' "${KMI}" > "$OUT/kmis"
+          printf '%s\n' "${KMI}" > "$OUT/kmi_override"
+
           # load.sh 不用内核 insmod，而是调 bin/susfs_insmod（它的 userspace
           # 加载器，负责 -p probe map 与 expose_proc=1 传参）。缺这个文件模块
           # 根本加载不起来，所以必须随包提供。
@@ -151,8 +158,17 @@ jobs:
           printf '%s\n' \
             '#!/system/bin/sh' \
             'MODDIR=${0%/*}' \
-            '[ -f "$MODDIR/load.sh" ] && /system/bin/sh "$MODDIR/load.sh"' \
-            '[ -f "$MODDIR/hmt-load.sh" ] && /system/bin/sh "$MODDIR/hmt-load.sh"' \
+            'LOG=/data/adb/susfs_hmt_lkm.log' \
+            '{' \
+            '  echo "=== load attempt $(date) ==="' \
+            '  echo "kernel: $(cat /proc/version 2>/dev/null)"' \
+            '  echo "--- susfs ---"' \
+            '  [ -f "$MODDIR/load.sh" ] && /system/bin/sh "$MODDIR/load.sh" 2>&1' \
+            '  echo "--- hmt ---"' \
+            '  [ -f "$MODDIR/hmt-load.sh" ] && /system/bin/sh "$MODDIR/hmt-load.sh" 2>&1' \
+            '  echo "--- loaded modules ---"' \
+            '  lsmod 2>/dev/null | grep -E "susfs_guard_lkm|^hmt " || echo "(none)"' \
+            '} > "$LOG" 2>&1' \
             'exit 0' \
             > "$OUT/post-fs-data.sh"
           chmod 755 "$OUT/post-fs-data.sh"
