@@ -13,9 +13,9 @@ struct hmt_syms hmt_sym;
 static unsigned long (*hmt_kln)(const char *name);
 static int (*hmt_set_memory_rw)(unsigned long addr, int numpages);
 static int (*hmt_set_memory_ro)(unsigned long addr, int numpages);
-static void *(*hmt_vmap)(struct page **pages, unsigned int count,
-			 unsigned long flags, pgprot_t prot);
-static void (*hmt_vunmap)(const void *addr);
+/* 内核镜像的起止，用于判断目标地址是否落在 KIMAGE 区 */
+static unsigned long hmt_stext;
+static unsigned long hmt_end;
 
 static int hmt_bootstrap(void)
 {
@@ -56,35 +56,26 @@ static void *sym(const char *name)
 int hmt_ro_write(void *dst, const void *src, size_t len)
 {
 	unsigned long start = (unsigned long)dst;
-	unsigned long offset = start & ~PAGE_MASK;
 
 	/*
-	 * 首选路径：用 vmap 建一个可写别名映射同一张物理页，直接改内容。
+	 * .rodata 位于内核镜像区（KIMAGE_VADDR），既不在 linear map 也不在
+	 * 模块区，所以：
+	 *   - set_memory_rw() 被 change_memory_common() 拒（只收 core text）-> -EINVAL
+	 *   - virt_to_page()/vmap() 拿到的 page 无效（实测 vmap 直接失败并 dump 栈）
 	 *
-	 * 不能用 set_memory_rw 改 .rodata —— arm64 的 change_memory_common()
-	 * 只接受 core kernel text 区间的地址，对 .rodata 直接返回 -EINVAL
-	 * （实测：set_memory_rw(ffffffdcd1730000,1) failed: -22）。
-	 *
-	 * arm64 的 D-cache 是 PIPT，同一物理页经不同虚拟地址访问命中同一
-	 * cache line，所以别名写完不需要额外刷 cache；.rodata 不可执行，
-	 * 也无需 I-cache 同步。
+	 * 正确路径：__pa_symbol() 把镜像虚拟地址转成物理地址（它才认 KIMAGE 区，
+	 * 普通 __pa() 明确不适用于镜像地址），再用 __va() 取 linear map 的别名 ——
+	 * 那一页是 PAGE_KERNEL，可写。arm64 D-cache 是 PIPT，别名写完无需刷 cache；
+	 * .rodata 不可执行，也无需 I-cache 同步。
 	 */
-	if (hmt_vmap && hmt_vunmap && offset + len <= PAGE_SIZE) {
-		struct page *page = virt_to_page((void *)start);
+	if (hmt_stext && hmt_end && start >= hmt_stext && start < hmt_end) {
+		u8 *alias = (u8 *)__va(__pa_symbol(start));
 
-		if (page) {
-			void *alias = hmt_vmap(&page, 1, VM_MAP, PAGE_KERNEL);
-
-			if (alias) {
-				memcpy((u8 *)alias + offset, src, len);
-				hmt_vunmap(alias);
-				return 0;
-			}
-			hmt_err("vmap(%lx) failed, falling back\n", start);
-		}
+		memcpy(alias, src, len);
+		return 0;
 	}
 
-	/* 退化路径：只对 core kernel text 有效 */
+	/* 非镜像地址（理论上不会走到）：退回 set_memory_rw */
 	if (!hmt_set_memory_rw || !hmt_set_memory_ro)
 		return -EOPNOTSUPP;
 
@@ -121,15 +112,14 @@ int hmt_resolve_syms(void)
 
 	hmt_set_memory_rw = hmt_lookup("set_memory_rw");
 	hmt_set_memory_ro = hmt_lookup("set_memory_ro");
-	hmt_vmap = hmt_lookup("vmap");
-	hmt_vunmap = hmt_lookup("vunmap");
 
-	if (!hmt_vmap || !hmt_vunmap) {
-		hmt_err("vmap/vunmap unavailable, cannot patch rodata\n");
+	hmt_stext = (unsigned long)hmt_lookup("_stext");
+	hmt_end = (unsigned long)hmt_lookup("_end");
+	if (!hmt_stext || !hmt_end) {
+		hmt_err("_stext/_end unavailable, cannot locate kernel image\n");
 		return -ENOENT;
 	}
-	if (!hmt_set_memory_rw || !hmt_set_memory_ro)
-		hmt_err("set_memory_rw/ro unavailable, vmap path only\n");
+	hmt_info("kernel image: %lx-%lx\n", hmt_stext, hmt_end);
 
 	hmt_sym.smap_gather_stats = sym("smap_gather_stats");
 	hmt_sym.__show_smap = sym("__show_smap");
