@@ -33,6 +33,7 @@
 #include <linux/kallsyms.h>
 #include <linux/kprobes.h>
 #include <linux/set_memory.h>
+#include <linux/vmalloc.h>
 #include <linux/huge_mm.h>
 #include <linux/pagemap.h>
 #include <linux/pkeys.h>

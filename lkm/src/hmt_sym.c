@@ -13,6 +13,9 @@ struct hmt_syms hmt_sym;
 static unsigned long (*hmt_kln)(const char *name);
 static int (*hmt_set_memory_rw)(unsigned long addr, int numpages);
 static int (*hmt_set_memory_ro)(unsigned long addr, int numpages);
+static void *(*hmt_vmap)(struct page **pages, unsigned int count,
+			 unsigned long flags, pgprot_t prot);
+static void (*hmt_vunmap)(const void *addr);
 
 static int hmt_bootstrap(void)
 {
@@ -53,27 +56,59 @@ static void *sym(const char *name)
 int hmt_ro_write(void *dst, const void *src, size_t len)
 {
 	unsigned long start = (unsigned long)dst;
-	unsigned long page_start = start & PAGE_MASK;
-	unsigned long page_end = PAGE_ALIGN(start + len);
-	int npages = (page_end - page_start) >> PAGE_SHIFT;
-	int ret;
+	unsigned long offset = start & ~PAGE_MASK;
 
+	/*
+	 * 首选路径：用 vmap 建一个可写别名映射同一张物理页，直接改内容。
+	 *
+	 * 不能用 set_memory_rw 改 .rodata —— arm64 的 change_memory_common()
+	 * 只接受 core kernel text 区间的地址，对 .rodata 直接返回 -EINVAL
+	 * （实测：set_memory_rw(ffffffdcd1730000,1) failed: -22）。
+	 *
+	 * arm64 的 D-cache 是 PIPT，同一物理页经不同虚拟地址访问命中同一
+	 * cache line，所以别名写完不需要额外刷 cache；.rodata 不可执行，
+	 * 也无需 I-cache 同步。
+	 */
+	if (hmt_vmap && hmt_vunmap && offset + len <= PAGE_SIZE) {
+		struct page *page = virt_to_page((void *)start);
+
+		if (page) {
+			void *alias = hmt_vmap(&page, 1, VM_MAP, PAGE_KERNEL);
+
+			if (alias) {
+				memcpy((u8 *)alias + offset, src, len);
+				hmt_vunmap(alias);
+				return 0;
+			}
+			hmt_err("vmap(%lx) failed, falling back\n", start);
+		}
+	}
+
+	/* 退化路径：只对 core kernel text 有效 */
 	if (!hmt_set_memory_rw || !hmt_set_memory_ro)
 		return -EOPNOTSUPP;
 
-	ret = hmt_set_memory_rw(page_start, npages);
-	if (ret) {
-		hmt_err("set_memory_rw(%lx,%d) failed: %d\n", page_start, npages, ret);
+	{
+		unsigned long page_start = start & PAGE_MASK;
+		unsigned long page_end = PAGE_ALIGN(start + len);
+		int npages = (page_end - page_start) >> PAGE_SHIFT;
+		int ret;
+
+		ret = hmt_set_memory_rw(page_start, npages);
+		if (ret) {
+			hmt_err("set_memory_rw(%lx,%d) failed: %d\n",
+				page_start, npages, ret);
+			return ret;
+		}
+
+		memcpy(dst, src, len);
+
+		ret = hmt_set_memory_ro(page_start, npages);
+		if (ret)
+			hmt_err("set_memory_ro(%lx,%d) failed: %d\n",
+				page_start, npages, ret);
 		return ret;
 	}
-
-	memcpy(dst, src, len);
-
-	ret = hmt_set_memory_ro(page_start, npages);
-	if (ret)
-		hmt_err("set_memory_ro(%lx,%d) failed: %d\n", page_start, npages, ret);
-
-	return ret;
 }
 
 int hmt_resolve_syms(void)
@@ -84,12 +119,17 @@ int hmt_resolve_syms(void)
 	if (ret)
 		return ret;
 
-	hmt_set_memory_rw = sym("set_memory_rw");
-	hmt_set_memory_ro = sym("set_memory_ro");
-	if (!hmt_set_memory_rw || !hmt_set_memory_ro) {
-		hmt_err("set_memory_rw/ro unavailable, cannot patch rodata\n");
+	hmt_set_memory_rw = hmt_lookup("set_memory_rw");
+	hmt_set_memory_ro = hmt_lookup("set_memory_ro");
+	hmt_vmap = hmt_lookup("vmap");
+	hmt_vunmap = hmt_lookup("vunmap");
+
+	if (!hmt_vmap || !hmt_vunmap) {
+		hmt_err("vmap/vunmap unavailable, cannot patch rodata\n");
 		return -ENOENT;
 	}
+	if (!hmt_set_memory_rw || !hmt_set_memory_ro)
+		hmt_err("set_memory_rw/ro unavailable, vmap path only\n");
 
 	hmt_sym.smap_gather_stats = sym("smap_gather_stats");
 	hmt_sym.__show_smap = sym("__show_smap");

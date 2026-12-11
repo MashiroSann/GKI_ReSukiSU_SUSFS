@@ -15,7 +15,7 @@
 #    原地改写 .ko 的 .modinfo 再重试——这是上行模块能在各版本 GKI 上通用的原因。
 
 MODDIR=${0%/*}
-KO="$MODDIR/hmt.ko"
+KO="$MODDIR/lib/hmt.ko"
 LOADER="$MODDIR/bin/susfs_insmod"
 
 [ -f "$KO" ] || exit 0
