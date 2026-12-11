@@ -191,7 +191,8 @@ static unsigned long hmt_fake_ino(const struct vm_area_struct *vma)
  * 打印一条伪 memfd 的 maps 行。
  * 呈现为 ART 可写缓冲窗口：去掉 EXEC/MAYEXEC -> rw-s，名字不带 (deleted)。
  */
-void hmt_show_fake_memfd(struct seq_file *m, const struct vm_area_struct *vma)
+void __nocfi hmt_show_fake_memfd(struct seq_file *m,
+				 const struct vm_area_struct *vma)
 {
 	vm_flags_t flags = (vma->vm_flags & ~(VM_EXEC | VM_MAYEXEC)) | VM_MAYSHARE;
 
