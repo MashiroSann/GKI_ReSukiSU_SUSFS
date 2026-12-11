@@ -958,6 +958,16 @@ jobs:
       # 而 AnyKernel3 只替换 Image、不带内核模块；stock 内核这两项是内建的（=y）。
       # 我们编成 =m 时设备上既没有 rfkill.ko 也没有 arc4.ko，Wi-Fi 驱动链会
       # 在 insmod 时因 Unknown symbol 断裂（cfg80211 → mac80211 → qca_cld3_*）。
+      #
+      # 证据（原厂 boot.img，kernel 6.12.69-android16-6-g0d80ee00f747-...-4k，
+      # arch/arm64/boot/Image 的 __ksymtab_strings 明文检索）：
+      #   FOUND  rfkill_register / rfkill_unregister / rfkill_alloc
+      #          rfkill_resume_polling / rfkill_pause_polling
+      #          arc4_setkey / arc4_crypt
+      #   MISS   cfg80211_dev_rename / ieee80211_alloc_hw_nm   ← 无线协议栈是模块
+      # => stock 的组合是「两项内建 + 无线模块化」，我们必须复刻后半段前提。
+      # 该结论与 SUSFS / hide_memory_traces / BakaSU 无关：Clean 变体同样断网，
+      # 换回原厂 Image 即恢复，属 GKI 6.12 的模块拆分差异，不是我们的补丁引入的。
       - name: 强制内建 vendor 依赖符号
         working-directory: ${{ env.KERNEL_ROOT }}/common
         run: |
@@ -1129,6 +1139,27 @@ jobs:
           fi
           echo "hide_memory_traces 已应用："
           git --no-pager diff --stat -- fs/proc/task_mmu.c
+
+      # ==================== 补 SUSFS 6.12 的 smaps_rollup 缺口 ====================
+      # 上游 gki-android16-6.12 补丁里 show_smaps_rollup() 的 hunk 是按 6.6 形态写的
+      # （单分支 + smap_gather_stats(priv, vma, &mss) 三参数），而 android16-6.12
+      # 已改成 maple-tree 迭代 + case 1&2 / case 4 两分支 + smap_gather_stats(vma, &mss, last)，
+      # 该 hunk 必然 reject（构建产物里残留 fs/proc/task_mmu.c.rej）。
+      # 后果：show_map_vma / show_smap / pagemap_read 三处有 SUS_MAP 过滤，唯独
+      # show_smaps_rollup 没有 —— 被隐藏的映射仍计入 rollup 的 Rss/Pss，
+      # 检测器把 smaps 逐条求和与 smaps_rollup 一比就能反推出「有隐藏映射」。
+      # 这里按语义等价方式补上，与 hide_memory_traces 是否启用无关。
+      - name: 补 SUSFS 6.12 smaps_rollup 的 SUS_MAP 过滤
+        if: ${{ inputs.clean_build != true && inputs.enable_susfs && inputs.kernel_version == '6.12' }}
+        working-directory: ${{ env.KERNEL_ROOT }}/common
+        run: |
+          set -euo pipefail
+          python3 "$GITHUB_WORKSPACE/scripts/fix_susfs612_smaps_rollup.py" . --kernel "${{ inputs.kernel_version }}"
+          if ! grep -q 'hmt_sus_map_vma' fs/proc/task_mmu.c; then
+            echo "::error::smaps_rollup 的 SUS_MAP 过滤未生效（show_smaps_rollup 结构可能又变了）"
+            exit 1
+          fi
+          grep -n 'hmt_sus_map_vma' fs/proc/task_mmu.c
 
       - name: 集成 Droidspaces 支持
         if: inputs.clean_build != true && inputs.droidspaces != 'off'
@@ -2008,6 +2039,43 @@ jobs:
               MISSING=1
             fi
           fi
+          # vendor 模块依赖符号必须内建：AnyKernel3 只替换 Image、不带内核模块，
+          # 而设备上的 cfg80211.ko / mac80211.ko（GKI 模块，非 vmlinux 的一部分）
+          # 是 UPSTREAM 预编译产物，只能靠 Image 里的 EXPORT_SYMBOL 解析。
+          # 原厂 boot.img 字节级核对（6.12.69-android16-...-4k）：
+          #   __ksymtab_strings 中 rfkill_register/rfkill_alloc/arc4_setkey/arc4_crypt 均在，
+          #   而 cfg80211_dev_rename/ieee80211_alloc_hw_nm 不在 => stock 是「两项内建 + 无线模块化」。
+          # 一旦 defconfig 回落成 =m，符号从 Image 消失 -> Unknown symbol -> Wi-Fi 链断裂。
+          VENDOR_SYMS="rfkill_register rfkill_unregister rfkill_alloc rfkill_resume_polling rfkill_pause_polling arc4_setkey arc4_crypt"
+          VENDOR_MISS=""
+          for SYM in $VENDOR_SYMS; do
+            if grep -aqF -- "$SYM" "$IMG"; then
+              echo "  [ok]   $SYM"
+            else
+              echo "  [MISS] $SYM"
+              VENDOR_MISS="$VENDOR_MISS $SYM"
+            fi
+          done
+          {
+            echo "### vendor 依赖符号自检（${{ inputs.android_version }}-${{ inputs.kernel_version }}）"
+            echo ""
+            echo "| 符号 | 状态 |"
+            echo "| --- | --- |"
+            for SYM in $VENDOR_SYMS; do
+              if grep -aqF -- "$SYM" "$IMG"; then echo "| \`$SYM\` | ok |"; else echo "| \`$SYM\` | **MISS** |"; fi
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ -n "$VENDOR_MISS" ]; then
+            # android16/6.12 起 GKI 把这两项拆成独立模块，原厂明确内建；缺失必然断 Wi-Fi。
+            # 更早的 KMI（5.10/5.15）历史上未出现该问题，只告警，避免打断已验证的流水线。
+            if [ "${{ inputs.android_version }}" = "android16" ]; then
+              echo "::error::vendor 依赖符号缺失:$VENDOR_MISS —— defconfig 回落成 =m 或内建步骤被跳过，Wi-Fi 会断"
+              MISSING=1
+            else
+              echo "::warning::vendor 依赖符号缺失:$VENDOR_MISS（非 android16，仅告警）"
+            fi
+          fi
+
           if [ "$MISSING" = "1" ]; then
             echo "::error::可选功能标记自检失败：请检查 dispatch 参数是否传全"
             exit 1
@@ -2039,6 +2107,12 @@ jobs:
                 cp "$ORIG" "${DEST%.rej}"
               fi
               echo "$REL" >> "$REJECTS_DIR/index.txt"
+
+              # artifact 需要登录才能下载，这里把首个 hunk 直接打到日志，
+              # 让「哪个补丁在哪一行没打上」在 Actions 页面即可见。
+              echo "::group::rej $REL"
+              head -n 24 "$REJ" || true
+              echo "::endgroup::"
             done
           fi
 
