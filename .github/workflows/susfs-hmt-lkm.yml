@@ -148,11 +148,10 @@ jobs:
       - name: 打包
         run: |
           set -euo pipefail
-          cd "$GITHUB_WORKSPACE/out"
-          ZIP="$GITHUB_WORKSPACE/susfs-hmt-lkm-${KMI}.zip"
-          rm -f "$ZIP"
-          zip -r "$ZIP" module
-          unzip -l "$ZIP"
+          python3 "$GITHUB_WORKSPACE/scripts/pack_ksu_module.py" \
+            "$GITHUB_WORKSPACE/out/module" \
+            "$GITHUB_WORKSPACE/susfs-hmt-lkm-${KMI}.zip" \
+            module
 
       - name: 上传产物
         uses: actions/upload-artifact@v6
