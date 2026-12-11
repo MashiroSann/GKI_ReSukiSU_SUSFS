@@ -113,6 +113,7 @@ void *hmt_lookup(const char *name);
 bool hmt_fake_memfd(const struct vm_area_struct *vma);
 bool hmt_is_code_vma(const struct vm_area_struct *vma);
 bool hmt_report_file(const struct vm_area_struct *vma);
+bool hmt_sus_map_vma(const struct vm_area_struct *vma);
 unsigned long hmt_fake_ino(const struct vm_area_struct *vma);
 void hmt_show_fake_memfd(struct seq_file *m, const struct vm_area_struct *vma);
 void hmt_adjust_smap(struct vm_area_struct *vma, struct hmt_mss *mss);
