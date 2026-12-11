@@ -1,34 +1,50 @@
 #!/system/bin/sh
 # hide_memory_traces LKM —— 在 SUSFS 之后加载。
 #
-# 顺序说明：
-#   SUSFS 用 inline hook 改 show_map/show_smap 的函数入口，
-#   HMT 替换的是 proc_pid_*_operations.open 并自带 seq_operations；
-#   HMT 的 orig_show_map 取的是「当前入口地址」，SUSFS 的 inline hook
-#   写在同一地址上，因此两个顺序都能链式生效。这里仍固定 SUSFS 先加载，
-#   保证 orig_show_map 拿到的是已挂钩入口，行为稳定可预测。
+# 两个要点：
+#
+# 1) 加载顺序。SUSFS 用 inline hook 改 show_map/show_smap 的函数入口，HMT 改的是
+#    seq_operations->show 数据指针；HMT 的 orig_show_map 取「当前入口地址」，
+#    留同一个地址上，两个顺序都能链式生效。这里固定 SUSFS 先、HMT 后。
+#
+# 2) 必须用 bin/susfs_insmod，不能用内核 insmod / ksud insmod。
+#    DDK 镜像编出来的模块 vermagic 是 "6.12.76-4k"，而设备原厂内核是
+#    "6.12.69-android16-6-g0d80ee00f747-ab15461283-4k"，精确匹配不通过；
+#    目标内核 CONFIG_MODULE_FORCE_LOAD=n，insmod -f 也走不通。
+#    susfs_insmod 会在 init_module 失败后从内核日志取内核要求的 vermagic 字符串，
+#    原地改写 .ko 的 .modinfo 再重试——这是上行模块能在各版本 GKI 上通用的原因。
 
 MODDIR=${0%/*}
 KO="$MODDIR/hmt.ko"
+LOADER="$MODDIR/bin/susfs_insmod"
 
 [ -f "$KO" ] || exit 0
 
-# 已加载则跳过（/sys/module/hmt 在 module_init 成功后出现）
+# /sys/module/hmt 只在 module_init 成功后出现
 [ -d /sys/module/hmt ] && exit 0
 
-try_insmod() {
+if [ ! -x "$LOADER" ]; then
+    echo "hmt: loader missing, fallback to insmod" > /dev/kmsg 2>/dev/null
     if command -v ksud >/dev/null 2>&1; then
-        ksud insmod "$KO" >/dev/null 2>&1 && return 0
+        ksud insmod "$KO" >/dev/null 2>&1 && exit 0
     fi
-    insmod "$KO" >/dev/null 2>&1 && return 0
-    for k in /data/adb/ksu/bin/ksud /data/adb/ksud /data/adb/ap/bin/ksud; do
-        [ -x "$k" ] && "$k" insmod "$KO" >/dev/null 2>&1 && return 0
-    done
-    return 1
-}
+    insmod "$KO" >/dev/null 2>&1
+    exit 0
+fi
 
-if ! try_insmod; then
-    echo "hmt: insmod failed" > /dev/kmsg 2>/dev/null
+# init_module(2) 会在内核里跑完 module_init 才返回，给个上限避免卡住开机
+TIMEOUT_BIN=""
+for t in /system/bin/timeout /data/adb/ksu/bin/busybox; do
+    [ -x "$t" ] && { TIMEOUT_BIN="$t"; break; }
+done
+
+if [ -n "$TIMEOUT_BIN" ]; then
+    case "$TIMEOUT_BIN" in
+        *busybox) "$TIMEOUT_BIN" timeout 60 "$LOADER" "$KO" ;;
+        *)        "$TIMEOUT_BIN" 60 "$LOADER" "$KO" ;;
+    esac
+else
+    "$LOADER" "$KO"
 fi
 
 exit 0

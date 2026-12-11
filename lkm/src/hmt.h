@@ -83,6 +83,15 @@ struct hmt_mss {
 	u64 swap_pss;
 };
 
+/* 函数入口 hook 描述 */
+struct hmt_hook {
+	void *target;
+	void *hook;
+	u32 *tramp;
+	u32 saved[4];
+	bool installed;
+};
+
 /* 运行时解析到的内核符号（全部走 kallsyms，不依赖 EXPORT） */
 struct hmt_syms {
 	void (*smap_gather_stats)(struct vm_area_struct *vma,
@@ -98,6 +107,7 @@ struct hmt_syms {
 				    unsigned int tva_flags, unsigned long orders);
 	struct seq_operations *maps_seq;
 	struct seq_operations *smaps_seq;
+	struct proc_ops *pagemap_ops;
 };
 
 extern struct hmt_syms hmt_sym;
@@ -115,6 +125,13 @@ bool hmt_sus_map_vma(const struct vm_area_struct *vma);
 unsigned long hmt_fake_ino(const struct vm_area_struct *vma);
 void hmt_show_fake_memfd(struct seq_file *m, const struct vm_area_struct *vma);
 void hmt_adjust_smap(struct vm_area_struct *vma, struct hmt_mss *mss);
+void hmt_gather(struct vm_area_struct *vma, struct hmt_mss *mss,
+		unsigned long last_vma_end);
+
+/* hmt_hook.c */
+int hmt_hook_init(void);
+int hmt_hook_install(struct hmt_hook *h, void *target, void *hook, void **orig);
+void hmt_hook_remove(struct hmt_hook *h);
 
 /* hmt_hooks.c */
 int hmt_install_hooks(void);
