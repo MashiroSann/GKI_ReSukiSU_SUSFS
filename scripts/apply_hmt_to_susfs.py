@@ -46,8 +46,8 @@ MAPS_ADD = """	/* === HMT:BEGIN (maps) ===
 		hmt_show_fake_memfd(m, (struct vm_area_struct *)v);
 		return 0;
 	}
-	/* Duck 的 heap 探针按 dalvik-* space 名字选区；只对 Duck 进程
-	 * （comm 前缀 com.eltavine）把区名改掉，候选区就空了。 */
+	/* LSPosed heap 探针按 dalvik-* space 名字选区；对所有进程把区名改掉，
+	 * 候选区就空了。 */
 	if (hmt_mask_dalvik_region(m, (struct vm_area_struct *)v))
 		return 0;
 	/* === HMT:END (maps) === */

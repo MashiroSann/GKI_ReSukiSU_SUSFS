@@ -216,10 +216,9 @@ void __nocfi hmt_show_fake_memfd(struct seq_file *m,
 /*
  * ---- Duck Detector 的 ART 堆视图 ----
  *
- * Duck 的 LSPosed heap 探针先读 /proc/self/maps，按 6 个 dalvik-* space
- * 名字挑候选区，再逐页读内容找 org.lsposed.* 字符串。把 Duck 进程看到的
- * 这些区名去掉 "dalvik-" 前缀，候选区匹配就为空，整段扫描直接跳过。
- * 只在 comm 是 Duck（com.eltavine*）的进程里做。
+ * LSPosed heap 探针（Duck 等）先读 /proc/self/maps，按 6 个 dalvik-* space
+ * 名字挑候选区，再逐页读内容找 org.lsposed.* 字符串。对所有进程把这些区名
+ * 去掉 "dalvik-" 前缀，候选区匹配就为空，整段扫描直接跳过。
  */
 static bool hmt_is_dalvik_space_name(const char *name)
 {
@@ -239,8 +238,6 @@ bool __nocfi hmt_mask_dalvik_region(struct seq_file *m,
 	const char *name;
 
 	if (!hmt_ready || !hmt_enabled)
-		return false;
-	if (strncmp(current->comm, "com.eltavine", 12) != 0)
 		return false;
 	if (!an)
 		return false;
