@@ -39,8 +39,9 @@ bool hmt_enabled = true;
 module_param_named(hmt_enabled, hmt_enabled, bool, 0644);
 MODULE_PARM_DESC(hmt_enabled, "hide_memory_traces: mask anonymous executable VMAs as ART jit-cache");
 
-/* ART jit-cache 可写缓冲窗口：pgoff 与原生一致为 0 */
-#define HMT_WBUF_PGOFF		0ULL
+/* ART jit-cache 的 r-xs 代码段 pgoff：原生布局是数据段 pgoff 0、代码段
+ * pgoff 0x02000000，伪装的是代码段，跟它一致 */
+#define HMT_WBUF_PGOFF		0x02000000ULL
 /* 找不到真实 jit-cache 时的兜底 inode */
 #define HMT_FAKE_INO		0x40000UL
 
@@ -189,12 +190,15 @@ static unsigned long hmt_fake_ino(const struct vm_area_struct *vma)
 
 /*
  * 打印一条伪 memfd 的 maps 行。
- * 呈现为 ART 可写缓冲窗口：去掉 EXEC/MAYEXEC -> rw-s，名字不带 (deleted)。
+ * 形态对齐真实 ART jit-cache 的 r-xs 段：保留 VM_EXEC、去掉写权限并置
+ * 共享位，名字带 (deleted)。旧版输出的 rw-s 是任何真实 jit-cache 都
+ * 不会出现的组合，逐行比对 maps 的检测器（chunqiu 等）会据此走异常分支。
  */
 void __nocfi hmt_show_fake_memfd(struct seq_file *m,
 				 const struct vm_area_struct *vma)
 {
-	vm_flags_t flags = (vma->vm_flags & ~(VM_EXEC | VM_MAYEXEC)) | VM_MAYSHARE;
+	vm_flags_t flags = (vma->vm_flags & ~(VM_WRITE | VM_MAYWRITE)) |
+			   VM_SHARED | VM_MAYSHARE;
 
 	fn_show_vma_header_prefix(m, vma->vm_start, vma->vm_end, flags,
 				  HMT_WBUF_PGOFF, MKDEV(0, 1),
@@ -203,7 +207,7 @@ void __nocfi hmt_show_fake_memfd(struct seq_file *m,
 		fn_seq_pad(m, ' ');
 	else
 		seq_putc(m, ' ');
-	seq_puts(m, "/memfd:jit-cache");
+	seq_puts(m, "/memfd:jit-cache (deleted)");
 	seq_putc(m, '\n');
 }
 
@@ -245,15 +249,17 @@ static void hmt_adjust_code_smap(struct hmt_mss *mss)
 
 static void hmt_emit_fake_vmflags(struct seq_file *m, struct vm_area_struct *vma)
 {
-	/* 伪装后的形态：rw-s，不再出现 ex / me。
-	 * 与源码内建版的行为一致 —— 那里同样只输出这六项。 */
-	vm_flags_t f = (vma->vm_flags & ~(VM_EXEC | VM_MAYEXEC)) | VM_MAYSHARE;
+	/* 与 maps 侧同一套 flags：r-xs，带 ex / me，不带 wr / mw。
+	 * 顺序按 bit 位，与内核原生 mnemonics 数组一致。 */
+	vm_flags_t f = (vma->vm_flags & ~(VM_WRITE | VM_MAYWRITE)) |
+		       VM_SHARED | VM_MAYSHARE;
 	static const struct {
 		vm_flags_t bit;
 		const char *name;
 	} mn[] = {
-		{ VM_READ, "rd" },     { VM_WRITE, "wr" },    { VM_SHARED, "sh" },
-		{ VM_MAYREAD, "mr" },  { VM_MAYWRITE, "mw" }, { VM_MAYSHARE, "ms" },
+		{ VM_READ, "rd" },    { VM_WRITE, "wr" },    { VM_EXEC, "ex" },
+		{ VM_SHARED, "sh" },  { VM_MAYREAD, "mr" },  { VM_MAYWRITE, "mw" },
+		{ VM_MAYEXEC, "me" }, { VM_MAYSHARE, "ms" },
 	};
 	int i;
 
