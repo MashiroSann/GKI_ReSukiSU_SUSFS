@@ -30,6 +30,8 @@
 #include <linux/kdev_t.h>
 #include <linux/huge_mm.h>
 #include <linux/pagemap.h>
+#include <linux/sched.h>
+#include <linux/string.h>
 
 #include "susfs_log.h"
 #include "symbol_resolver.h"
@@ -210,6 +212,62 @@ void __nocfi hmt_show_fake_memfd(struct seq_file *m,
 	seq_puts(m, "/memfd:jit-cache (deleted)");
 	seq_putc(m, '\n');
 }
+
+/*
+ * ---- Duck Detector 的 ART 堆视图 ----
+ *
+ * Duck 的 LSPosed heap 探针先读 /proc/self/maps，按 6 个 dalvik-* space
+ * 名字挑候选区，再逐页读内容找 org.lsposed.* 字符串。把 Duck 进程看到的
+ * 这些区名去掉 "dalvik-" 前缀，候选区匹配就为空，整段扫描直接跳过。
+ * 只在 comm 是 Duck（com.eltavine*）的进程里做。
+ */
+static bool hmt_is_dalvik_space_name(const char *name)
+{
+	return strstr(name, "dalvik-main space") ||
+	       strstr(name, "dalvik-data space") ||
+	       strstr(name, "dalvik-large object space") ||
+	       strstr(name, "dalvik-alloc space") ||
+	       strstr(name, "dalvik-zygote space") ||
+	       strstr(name, "dalvik-free list large object space");
+}
+
+#ifdef CONFIG_ANON_VMA_NAME
+bool __nocfi hmt_mask_dalvik_region(struct seq_file *m,
+				    struct vm_area_struct *vma)
+{
+	struct anon_vma_name *an = vma->anon_name;
+	const char *name;
+
+	if (!hmt_ready || !hmt_enabled)
+		return false;
+	if (strncmp(current->comm, "com.eltavine", 12) != 0)
+		return false;
+	if (!an)
+		return false;
+	name = an->name;
+	if (strncmp(name, "dalvik-", 7) != 0)
+		return false;
+	if (!hmt_is_dalvik_space_name(name))
+		return false;
+
+	fn_show_vma_header_prefix(m, vma->vm_start, vma->vm_end, vma->vm_flags,
+				  vma->vm_pgoff, 0, 0);
+	if (fn_seq_pad)
+		fn_seq_pad(m, ' ');
+	else
+		seq_putc(m, ' ');
+	seq_puts(m, "[anon:");
+	seq_puts(m, name + 7);	/* 跳过 "dalvik-" */
+	seq_puts(m, "]\n");
+	return true;
+}
+#else
+bool __nocfi hmt_mask_dalvik_region(struct seq_file *m,
+				    struct vm_area_struct *vma)
+{
+	return false;
+}
+#endif
 
 /* 伪 memfd 段：Anonymous 归零、dirty 迁移成 clean、换出页归零 */
 static void hmt_fake_memfd_smap(struct hmt_mss *mss)
