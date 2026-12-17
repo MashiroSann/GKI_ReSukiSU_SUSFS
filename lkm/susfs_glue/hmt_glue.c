@@ -32,9 +32,15 @@
 #include <linux/pagemap.h>
 #include <linux/sched.h>
 #include <linux/string.h>
+#include <linux/uaccess.h>
+#include <linux/file.h>
+#include <linux/fs.h>
+#include <asm/unistd.h>
 
 #include "susfs_log.h"
 #include "symbol_resolver.h"
+#include "susfs_hooks.h"
+#include "susfs_fp_hook.h"
 #include "hmt_glue.h"
 
 bool hmt_enabled = true;
@@ -214,57 +220,157 @@ void __nocfi hmt_show_fake_memfd(struct seq_file *m,
 }
 
 /*
- * ---- Duck Detector 的 ART 堆视图 ----
+ * ---- LSPosed 关键词过滤 ----
  *
- * LSPosed heap 探针（Duck 等）先读 /proc/self/maps，按 6 个 dalvik-* space
- * 名字挑候选区，再逐页读内容找 org.lsposed.* 字符串。对所有进程把这些区名
- * 去掉 "dalvik-" 前缀，候选区匹配就为空，整段扫描直接跳过。
+ * LSPosed 在 zygote 里加载后，org.lsposed.* 类名随 fork 留进每个 app 的
+ * dalvik 堆。Duck 等检测器读 /proc/self/maps 找 dalvik-* space 区，再用
+ * write(pipe_fd, addr, len) 把堆内容搬进 pipe 扫描（PipeMemoryReader）。
+ * 这里在 write 系统调用上过滤：源 buffer 落在 dalvik 区时，把内容里的
+ * LSPosed 关键词等长改写后再交给 pipe。只改 pipe 里的副本，不动原内存。
  */
-static bool hmt_is_dalvik_space_name(const char *name)
+struct hmt_kw {
+	const char *s;
+	unsigned int len;
+};
+
+static const struct hmt_kw hmt_kw[] = {
+	{ "lsposed",                 7 },
+	{ "org.lsposed",            12 },
+	{ "de.robv.android.xposed", 24 },
+	{ "xposedbridge",           13 },
+	{ "handlehookedmethod",     19 },
+	{ "lsplant",                 7 },
+	{ "libxposed",               9 },
+	{ "edxposed",                8 },
+	{ "lspatch",                 7 },
+	{ "lsposed-bridge",         14 },
+	{ "lsphooker_",             11 },
+};
+
+static inline char hmt_lc(char c)
 {
-	return strstr(name, "dalvik-main space") ||
-	       strstr(name, "dalvik-data space") ||
-	       strstr(name, "dalvik-large object space") ||
-	       strstr(name, "dalvik-alloc space") ||
-	       strstr(name, "dalvik-zygote space") ||
-	       strstr(name, "dalvik-free list large object space");
+	return (c >= 'A' && c <= 'Z') ? (char)(c - 'A' + 'a') : c;
 }
 
+/* 大小写不敏感地把命中的关键词整段改成 0x01；返回是否改过 */
+static bool hmt_scrub_keywords(char *buf, size_t len)
+{
+	bool changed = false;
+	size_t i;
+
+	for (i = 0; i < len; i++) {
+		unsigned int k;
+
+		for (k = 0; k < ARRAY_SIZE(hmt_kw); k++) {
+			unsigned int n = hmt_kw[k].len;
+			unsigned int j;
+
+			if (i + n > len)
+				continue;
+			for (j = 0; j < n; j++)
+				if (hmt_lc(buf[i + j]) != hmt_kw[k].s[j])
+					break;
+			if (j != n)
+				continue;
+			memset(buf + i, 0x01, n);
+			changed = true;
+			i += n - 1;
+			break;
+		}
+	}
+	return changed;
+}
+
+static bool hmt_vma_is_dalvik(unsigned long addr)
+{
+	struct mm_struct *mm = current->mm;
+	struct vm_area_struct *vma;
+	bool ok = false;
+
+	if (!mm)
+		return false;
+	if (!mmap_read_trylock(mm))
+		return false;
+	vma = find_vma(mm, addr);
 #ifdef CONFIG_ANON_VMA_NAME
-bool __nocfi hmt_mask_dalvik_region(struct seq_file *m,
-				    struct vm_area_struct *vma)
-{
-	struct anon_vma_name *an = vma->anon_name;
-	const char *name;
-
-	if (!hmt_ready || !hmt_enabled)
-		return false;
-	if (!an)
-		return false;
-	name = an->name;
-	if (strncmp(name, "dalvik-", 7) != 0)
-		return false;
-	if (!hmt_is_dalvik_space_name(name))
-		return false;
-
-	fn_show_vma_header_prefix(m, vma->vm_start, vma->vm_end, vma->vm_flags,
-				  vma->vm_pgoff, 0, 0);
-	if (fn_seq_pad)
-		fn_seq_pad(m, ' ');
-	else
-		seq_putc(m, ' ');
-	seq_puts(m, "[anon:");
-	seq_puts(m, name + 7);	/* 跳过 "dalvik-" */
-	seq_puts(m, "]\n");
-	return true;
-}
-#else
-bool __nocfi hmt_mask_dalvik_region(struct seq_file *m,
-				    struct vm_area_struct *vma)
-{
-	return false;
-}
+	if (vma && vma->anon_name &&
+	    strncmp(vma->anon_name->name, "dalvik-", 7) == 0)
+		ok = true;
 #endif
+	mmap_read_unlock(mm);
+	return ok;
+}
+
+#define HMT_WRITE_MAX	(64 * 1024)
+
+static susfs_syscall_fn_t hmt_orig_write;
+
+static long __nocfi noinline hmt_write_wrap(const struct pt_regs *regs)
+{
+	int fd = (int)regs->regs[0];
+	unsigned long ubuf = regs->regs[1];
+	size_t count = (size_t)regs->regs[2];
+	susfs_syscall_fn_t orig = READ_ONCE(hmt_orig_write);
+	struct fd f;
+	char *tmp;
+	loff_t pos;
+	long ret;
+
+	if (!orig)
+		return -ENOSYS;
+	if (!hmt_enabled || !count || count > HMT_WRITE_MAX)
+		return orig(regs);
+
+	f = fdget(fd);
+	if (!f.file)
+		return orig(regs);
+	if (!S_ISFIFO(file_inode(f.file)->i_mode)) {
+		fdput(f);
+		return orig(regs);
+	}
+	if (!hmt_vma_is_dalvik(ubuf)) {
+		fdput(f);
+		return orig(regs);
+	}
+
+	tmp = kmalloc(count, GFP_KERNEL);
+	if (!tmp) {
+		fdput(f);
+		return orig(regs);
+	}
+	if (copy_from_user(tmp, (const void __user *)ubuf, count)) {
+		kfree(tmp);
+		fdput(f);
+		return orig(regs);
+	}
+	if (!hmt_scrub_keywords(tmp, count)) {
+		kfree(tmp);
+		fdput(f);
+		return orig(regs);
+	}
+
+	pos = f.file->f_pos;
+	ret = kernel_write(f.file, tmp, count, &pos);
+	fdput(f);
+	kfree(tmp);
+	return ret;
+}
+
+static struct susfs_fp_hook hmt_write_hook = {
+	.nr = __NR_write,
+	.nr_compat = 0,
+	.name = "hmt/write",
+	.sym = "__arm64_sys_write",
+	.wrapper = hmt_write_wrap,
+	.orig_slot = &hmt_orig_write,
+};
+
+static struct susfs_hook hmt_write_reg = {
+	.owner = "hmt",
+	.name = "hmt/write",
+	.target = SUSFS_HOOK_TARGET_FP,
+	.fp = &hmt_write_hook,
+};
 
 /* 伪 memfd 段：Anonymous 归零、dirty 迁移成 clean、换出页归零 */
 static void hmt_fake_memfd_smap(struct hmt_mss *mss)
@@ -373,6 +479,8 @@ int __nocfi hmt_show_smap_full(struct seq_file *m,
 
 int hmt_glue_init(void)
 {
+	int rc;
+
 	fn_show_vma_header_prefix = (void *)find_kernel_symbol_exact("show_vma_header_prefix");
 	fn_smap_gather_stats = (void *)find_kernel_symbol_exact("smap_gather_stats");
 	fn___show_smap = (void *)find_kernel_symbol_exact("__show_smap");
@@ -390,6 +498,19 @@ int hmt_glue_init(void)
 		pr_warn("__thp_vma_allowable_orders missing, THPeligible will be 0\n");
 
 	hmt_ready = true;
+
+	rc = susfs_hook_register(&hmt_write_reg);
+	if (rc < 0)
+		pr_warn("write keyword filter not installed (%d)\n", rc);
+	else
+		SUSFS_LOGI("hmt: write keyword filter armed\n");
+
 	SUSFS_LOGI("hmt: ready (enabled=%d)\n", hmt_enabled);
 	return 0;
+}
+
+void hmt_glue_exit(void)
+{
+	if (hmt_write_reg.backend != SUSFS_HOOK_BACKEND_NONE)
+		susfs_hook_unregister(&hmt_write_reg);
 }

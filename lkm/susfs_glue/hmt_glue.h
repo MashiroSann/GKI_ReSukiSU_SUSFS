@@ -18,6 +18,7 @@ struct vm_area_struct;
 extern bool hmt_enabled;
 
 int hmt_glue_init(void);
+void hmt_glue_exit(void);
 
 /* 这个 VMA 是不是要伪装成 ART jit-cache 的匿名可执行段 */
 bool hmt_fake_memfd(const struct vm_area_struct *vma);
@@ -28,9 +29,5 @@ void __nocfi hmt_show_fake_memfd(struct seq_file *m,
 
 /* 完整输出一条伪 memfd 的 smaps 块（含记账与 VmFlags） */
 int __nocfi hmt_show_smap_full(struct seq_file *m, struct vm_area_struct *vma);
-
-/* Duck 进程 maps 里的 dalvik-* space 区改名，断掉 heap 扫描的候选匹配 */
-bool __nocfi hmt_mask_dalvik_region(struct seq_file *m,
-				    struct vm_area_struct *vma);
 
 #endif /* _HMT_GLUE_H */

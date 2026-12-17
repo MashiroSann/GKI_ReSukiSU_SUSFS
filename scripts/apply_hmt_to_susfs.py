@@ -46,10 +46,6 @@ MAPS_ADD = """	/* === HMT:BEGIN (maps) ===
 		hmt_show_fake_memfd(m, (struct vm_area_struct *)v);
 		return 0;
 	}
-	/* LSPosed heap 探针按 dalvik-* space 名字选区；对所有进程把区名改掉，
-	 * 候选区就空了。 */
-	if (hmt_mask_dalvik_region(m, (struct vm_area_struct *)v))
-		return 0;
 	/* === HMT:END (maps) === */
 """
 
@@ -74,6 +70,16 @@ INIT_ADD = """    /* === HMT:BEGIN (init) === */
     hmt_glue_init();
     /* === HMT:END (init) === */
     sus_map_arm_show_wrappers();"""
+
+# --- 6. exit 调用 --------------------------------------------------------
+# 卸载时先注销 write syscall hook，再由已有的 susfs_fp_drain() 等在途调用退出
+EXIT_ANCHOR = """    /* A caller can still be inside a wrapper after its entry is restored: wait
+     * for it before the module text may go away. */
+    susfs_fp_drain();"""
+EXIT_ADD = """    /* === HMT:BEGIN (exit) === */
+    hmt_glue_exit();
+    /* === HMT:END (exit) === */
+"""
 
 
 def read(p):
@@ -160,6 +166,18 @@ def main():
         write(sm, s)
         print("  [ok]   init")
 
+    # 4b) exit 调用
+    s = read(sm)
+    if "HMT:BEGIN (exit)" in s:
+        print("  [skip] exit: 已注入")
+    elif EXIT_ANCHOR not in s:
+        print("  [FAIL] exit: 锚点未找到")
+        ok = False
+    else:
+        s = s.replace(EXIT_ANCHOR, EXIT_ADD + EXIT_ANCHOR, 1)
+        write(sm, s)
+        print("  [ok]   exit")
+
     # 5) 自检
     s = read(sm)
     checks = [
@@ -167,6 +185,7 @@ def main():
         ("maps 分支", "HMT:BEGIN (maps)"),
         ("smaps 分支", "HMT:BEGIN (smaps)"),
         ("init 调用", "HMT:BEGIN (init)"),
+        ("exit 调用", "HMT:BEGIN (exit)"),
     ]
     for label, token in checks:
         found = token in s
