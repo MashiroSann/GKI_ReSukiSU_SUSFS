@@ -322,9 +322,9 @@ static long __nocfi noinline hmt_write_wrap(const struct pt_regs *regs)
 		return orig(regs);
 
 	f = fdget(fd);
-	if (!f.file)
+	if (fd_empty(f))
 		return orig(regs);
-	if (!S_ISFIFO(file_inode(f.file)->i_mode)) {
+	if (!S_ISFIFO(file_inode(fd_file(f))->i_mode)) {
 		fdput(f);
 		return orig(regs);
 	}
@@ -349,8 +349,8 @@ static long __nocfi noinline hmt_write_wrap(const struct pt_regs *regs)
 		return orig(regs);
 	}
 
-	pos = f.file->f_pos;
-	ret = kernel_write(f.file, tmp, count, &pos);
+	pos = fd_file(f)->f_pos;
+	ret = kernel_write(fd_file(f), tmp, count, &pos);
 	fdput(f);
 	kfree(tmp);
 	return ret;
