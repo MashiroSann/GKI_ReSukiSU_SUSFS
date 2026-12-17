@@ -234,17 +234,17 @@ struct hmt_kw {
 };
 
 static const struct hmt_kw hmt_kw[] = {
-	{ "lsposed",                 7 },
-	{ "org.lsposed",            12 },
-	{ "de.robv.android.xposed", 24 },
-	{ "xposedbridge",           13 },
-	{ "handlehookedmethod",     19 },
-	{ "lsplant",                 7 },
-	{ "libxposed",               9 },
-	{ "edxposed",                8 },
-	{ "lspatch",                 7 },
-	{ "lsposed-bridge",         14 },
-	{ "lsphooker_",             11 },
+	{ "lsposed",                sizeof("lsposed") - 1 },
+	{ "org.lsposed",            sizeof("org.lsposed") - 1 },
+	{ "de.robv.android.xposed", sizeof("de.robv.android.xposed") - 1 },
+	{ "xposedbridge",           sizeof("xposedbridge") - 1 },
+	{ "handlehookedmethod",     sizeof("handlehookedmethod") - 1 },
+	{ "lsplant",                sizeof("lsplant") - 1 },
+	{ "libxposed",              sizeof("libxposed") - 1 },
+	{ "edxposed",               sizeof("edxposed") - 1 },
+	{ "lspatch",                sizeof("lspatch") - 1 },
+	{ "lsposed-bridge",         sizeof("lsposed-bridge") - 1 },
+	{ "lsphooker_",             sizeof("lsphooker_") - 1 },
 };
 
 static inline char hmt_lc(char c)
