@@ -34,7 +34,6 @@
 #include <linux/string.h>
 #include <linux/uaccess.h>
 #include <linux/file.h>
-#include <linux/fs.h>
 #include <asm/unistd.h>
 
 #include "susfs_log.h"
@@ -194,6 +193,17 @@ static unsigned long hmt_fake_ino(const struct vm_area_struct *vma)
 	return ino ? ino : HMT_FAKE_INO;
 }
 
+/*
+ * 伪 jit-cache 段在 maps/smaps 里的 flags 视图：去掉当前写权限 VM_WRITE、
+ * 置共享位并保留 VM_MAYWRITE（真实 jit-cache 的 r-xs 段带 mw）。
+ * maps 头（只用 r/w/x 与 MAYSHARE）和 smaps 的 VmFlags 共用这一份。
+ */
+static vm_flags_t hmt_fake_vm_flags(const struct vm_area_struct *vma)
+{
+	return (vma->vm_flags & ~VM_WRITE) |
+	       VM_SHARED | VM_MAYSHARE | VM_MAYWRITE;
+}
+
 /* ---------------------------------------------------------------- 输出 */
 
 /*
@@ -205,8 +215,7 @@ static unsigned long hmt_fake_ino(const struct vm_area_struct *vma)
 void __nocfi hmt_show_fake_memfd(struct seq_file *m,
 				 const struct vm_area_struct *vma)
 {
-	vm_flags_t flags = (vma->vm_flags & ~(VM_WRITE | VM_MAYWRITE)) |
-			   VM_SHARED | VM_MAYSHARE;
+	vm_flags_t flags = hmt_fake_vm_flags(vma);
 
 	fn_show_vma_header_prefix(m, vma->vm_start, vma->vm_end, flags,
 				  HMT_WBUF_PGOFF, MKDEV(0, 1),
@@ -293,7 +302,8 @@ static bool hmt_vma_is_dalvik(unsigned long addr)
 		return false;
 	vma = find_vma(mm, addr);
 #ifdef CONFIG_ANON_VMA_NAME
-	if (vma && vma->anon_name &&
+	/* find_vma 返回“首个 vm_end > addr”的 VMA，不保证 addr 在它里面 */
+	if (vma && addr >= vma->vm_start && vma->anon_name &&
 	    strncmp(vma->anon_name->name, "dalvik-", 7) == 0)
 		ok = true;
 #endif
@@ -303,14 +313,23 @@ static bool hmt_vma_is_dalvik(unsigned long addr)
 
 #define HMT_WRITE_MAX	(64 * 1024)
 
-static susfs_syscall_fn_t hmt_orig_write;
+/* AArch32 syscall 表里 write 是 4（arch/arm/tools/syscall.tbl），
+ * 与原生 __NR_write 不同号，必须分别写清 */
+#define HMT_COMPAT_NR_WRITE	4
 
-static long __nocfi noinline hmt_write_wrap(const struct pt_regs *regs)
+static susfs_syscall_fn_t hmt_orig_write;
+static susfs_syscall_fn_t hmt_orig_write_compat;
+
+/*
+ * write 的公共实现：fd/ubuf/count 由两个入口按各自 ABI 取好，
+ * regs 原样传给 orig()（它自己从 regs 读参数）。
+ * 原生与 compat 各有一条 orig 槽，wrapper 传入对应的那条。
+ */
+static long __nocfi noinline hmt_write_do(const struct pt_regs *regs,
+					  susfs_syscall_fn_t orig,
+					  int fd, unsigned long ubuf,
+					  size_t count)
 {
-	int fd = (int)regs->regs[0];
-	unsigned long ubuf = regs->regs[1];
-	size_t count = (size_t)regs->regs[2];
-	susfs_syscall_fn_t orig = READ_ONCE(hmt_orig_write);
 	struct fd f;
 	char *tmp;
 	loff_t pos;
@@ -349,6 +368,9 @@ static long __nocfi noinline hmt_write_wrap(const struct pt_regs *regs)
 		return orig(regs);
 	}
 
+	/* FIFO 是 stream fd：原生 sys_write 对 stream 也不回写 f_pos，
+	 * 所以这里用 fdget（非 fdget_pos）+ 本地 pos 即可；
+	 * 若以后放宽 S_ISFIFO 判断，必须改回 fdget_pos 并写回 f_pos。 */
 	pos = fd_file(f)->f_pos;
 	ret = kernel_write(fd_file(f), tmp, count, &pos);
 	fdput(f);
@@ -356,13 +378,31 @@ static long __nocfi noinline hmt_write_wrap(const struct pt_regs *regs)
 	return ret;
 }
 
+static long __nocfi noinline hmt_write_wrap(const struct pt_regs *regs)
+{
+	return hmt_write_do(regs, READ_ONCE(hmt_orig_write),
+			    (int)regs->regs[0], regs->regs[1],
+			    (size_t)regs->regs[2]);
+}
+
+static long __nocfi noinline hmt_write_wrap_compat(const struct pt_regs *regs)
+{
+	/* compat 参数是 32 位，先截断再进入公共实现 */
+	return hmt_write_do(regs, READ_ONCE(hmt_orig_write_compat),
+			    (int)(u32)regs->regs[0],
+			    (unsigned long)(u32)regs->regs[1],
+			    (size_t)(u32)regs->regs[2]);
+}
+
 static struct susfs_fp_hook hmt_write_hook = {
 	.nr = __NR_write,
-	.nr_compat = 0,
+	.nr_compat = HMT_COMPAT_NR_WRITE,
 	.name = "hmt/write",
 	.sym = "__arm64_sys_write",
 	.wrapper = hmt_write_wrap,
+	.wrapper_compat = hmt_write_wrap_compat,
 	.orig_slot = &hmt_orig_write,
+	.orig_slot_compat = &hmt_orig_write_compat,
 };
 
 static struct susfs_hook hmt_write_reg = {
@@ -410,10 +450,7 @@ static void hmt_adjust_code_smap(struct hmt_mss *mss)
 
 static void hmt_emit_fake_vmflags(struct seq_file *m, struct vm_area_struct *vma)
 {
-	/* 与真实 ART jit-cache 的 r-xs 段一致（实测 "rd ex sh mr mw me ms"）：
-	 * 去掉当前写权限 VM_WRITE，保留/置上 VM_MAYWRITE；置共享位。 */
-	vm_flags_t f = (vma->vm_flags & ~VM_WRITE) |
-		       VM_SHARED | VM_MAYSHARE | VM_MAYWRITE;
+	vm_flags_t f = hmt_fake_vm_flags(vma);
 	static const struct {
 		vm_flags_t bit;
 		const char *name;
@@ -456,6 +493,9 @@ int __nocfi hmt_show_smap_full(struct seq_file *m,
 
 	hmt_show_fake_memfd(m, vma);
 
+	/* 伪段是匿名 exec VMA（vm_file/vm_ops 均为 NULL，无 VM_PAD 位）：
+	 * VMA_PAD_START(vma)==vm_end；vma_kernel_pagesize/vma_mmu_pagesize
+	 * 在这种 VMA 上也等于 PAGE_SIZE，所以此处常量与原生 show_smap 等价。 */
 	SEQ_PUT_DEC("Size:           ", vma->vm_end - vma->vm_start);
 	SEQ_PUT_DEC(" kB\nKernelPageSize: ", PAGE_SIZE);
 	SEQ_PUT_DEC(" kB\nMMUPageSize:    ", PAGE_SIZE);
