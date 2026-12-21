@@ -410,10 +410,10 @@ static void hmt_adjust_code_smap(struct hmt_mss *mss)
 
 static void hmt_emit_fake_vmflags(struct seq_file *m, struct vm_area_struct *vma)
 {
-	/* 与 maps 侧同一套 flags：r-xs，带 ex / me，不带 wr / mw。
-	 * 顺序按 bit 位，与内核原生 mnemonics 数组一致。 */
-	vm_flags_t f = (vma->vm_flags & ~(VM_WRITE | VM_MAYWRITE)) |
-		       VM_SHARED | VM_MAYSHARE;
+	/* 与真实 ART jit-cache 的 r-xs 段一致（实测 "rd ex sh mr mw me ms"）：
+	 * 去掉当前写权限 VM_WRITE，保留/置上 VM_MAYWRITE；置共享位。 */
+	vm_flags_t f = (vma->vm_flags & ~VM_WRITE) |
+		       VM_SHARED | VM_MAYSHARE | VM_MAYWRITE;
 	static const struct {
 		vm_flags_t bit;
 		const char *name;
