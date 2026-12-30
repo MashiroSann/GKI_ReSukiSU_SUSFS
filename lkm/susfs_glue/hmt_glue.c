@@ -267,7 +267,9 @@ void __nocfi hmt_show_fake_memfd(struct seq_file *m,
 		   (unsigned int)MAJOR(MKDEV(0, 1)),
 		   (unsigned int)MINOR(MKDEV(0, 1)),
 		   (unsigned long)hmt_fake_ino(vma));
-	seq_puts(m, "/memfd:jit-cache (deleted)");
+	/* 用本机真实 ART jit-code-cache 可执行段的名字；
+	 * 真机不存在 r-xs 权限的 /memfd:jit-cache (deleted) 条目。 */
+	seq_puts(m, "[anon_shmem:dalvik-jit-code-cache]");
 	seq_putc(m, '\n');
 }
 
