@@ -110,6 +110,39 @@ def patch_once(path, anchor, addition, label, after=True):
     return True
 
 
+def disable_sus_map_hiding(sm):
+    """把 sus_map_lookup() 钉死为 false：SUS_MAP 规则还能加、还能看，
+    但 maps/smaps/pagemap/gup/map_files 所有路径都不再隐藏任何 VMA。
+
+    xposed_susmap 模块给 Xposed 模块 APK 的 inode 打了 14 条 sus_map 规则；
+    Duck 新版 maps gap scan（mincore + MAP_FIXED_NOREPLACE）能发现
+    「内核里有 VMA、maps 里没有这一行」的缺口，判 VMA visibility mismatch（High）。
+    实测清空规则后 Duck Memory 段 10 条 High 全部消失。"""
+    s = read(sm)
+    if "HMT:BEGIN (susmap off)" in s:
+        print("  [skip] susmap off: 已注入")
+        return True
+    m = re.search(r"static bool sus_map_lookup\(unsigned long ino, dev_t dev\)\n\{\n.*?\n\}\n", s, re.S)
+    if not m:
+        print("  [FAIL] susmap off: 找不到 sus_map_lookup 函数体")
+        return False
+    stub = (
+        "static bool sus_map_lookup(unsigned long ino, dev_t dev)\n"
+        "{\n"
+        "    /* === HMT:BEGIN (susmap off) ===\n"
+        "     * 不隐藏任何 VMA。规则表和 /proc/susfs_map 接口保留，本函数查不到命中。 */\n"
+        "    (void)ino;\n"
+        "    (void)dev;\n"
+        "    return false;\n"
+        "    /* === HMT:END (susmap off) === */\n"
+        "}\n"
+    )
+    s = s[:m.start()] + stub + s[m.end():]
+    write(sm, s)
+    print("  [ok]   susmap off (sus_map_lookup -> false)")
+    return True
+
+
 def main():
     if len(sys.argv) < 3:
         print(__doc__)
@@ -153,6 +186,7 @@ def main():
     ok &= patch_once(sm, INC_ANCHOR, INC_ADD, "include")
     ok &= patch_once(sm, MAPS_ANCHOR, MAPS_ADD, "maps")
     ok &= patch_once(sm, SMAPS_ANCHOR, SMAPS_ADD, "smaps")
+    ok &= disable_sus_map_hiding(sm)
 
     # 4) init 调用
     s = read(sm)
@@ -186,6 +220,7 @@ def main():
         ("smaps 分支", "HMT:BEGIN (smaps)"),
         ("init 调用", "HMT:BEGIN (init)"),
         ("exit 调用", "HMT:BEGIN (exit)"),
+        ("susmap off", "HMT:BEGIN (susmap off)"),
     ]
     for label, token in checks:
         found = token in s
