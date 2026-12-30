@@ -59,6 +59,10 @@ bool hmt_write_kw = true;
 module_param_named(hmt_write_kw, hmt_write_kw, bool, 0644);
 MODULE_PARM_DESC(hmt_write_kw, "hide_memory_traces: scrub lsposed keywords on pipe writes");
 
+bool hmt_debug;
+module_param_named(hmt_debug, hmt_debug, bool, 0644);
+MODULE_PARM_DESC(hmt_debug, "hide_memory_traces: print fake-line arguments (debug)");
+
 /* ART jit-cache 的 r-xs 代码段 pgoff：原生布局是数据段 pgoff 0、代码段
  * pgoff 0x02000000，伪装的是代码段，跟它一致 */
 #define HMT_WBUF_PGOFF		0x02000000ULL
@@ -241,6 +245,13 @@ void __nocfi hmt_show_fake_memfd(struct seq_file *m,
 				 const struct vm_area_struct *vma)
 {
 	vm_flags_t flags = hmt_fake_vm_flags(vma);
+
+	if (hmt_debug)
+		pr_info("hmt dbg: start=%lx end=%lx vm_flags=%lx flags=%lx pgoff=%lx dev=%u ino=%lx fn=%px\n",
+			(unsigned long)vma->vm_start, (unsigned long)vma->vm_end,
+			(unsigned long)vma->vm_flags, (unsigned long)flags,
+			(unsigned long)HMT_WBUF_PGOFF, (unsigned)MKDEV(0, 1),
+			hmt_fake_ino(vma), (void *)fn_show_vma_header_prefix);
 
 	fn_show_vma_header_prefix(m, vma->vm_start, vma->vm_end, flags,
 				  HMT_WBUF_PGOFF, MKDEV(0, 1),
