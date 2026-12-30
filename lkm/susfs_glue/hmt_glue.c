@@ -253,13 +253,20 @@ void __nocfi hmt_show_fake_memfd(struct seq_file *m,
 			(unsigned long)HMT_WBUF_PGOFF, (unsigned)MKDEV(0, 1),
 			hmt_fake_ino(vma), (void *)fn_show_vma_header_prefix);
 
-	fn_show_vma_header_prefix(m, vma->vm_start, vma->vm_end, flags,
-				  HMT_WBUF_PGOFF, MKDEV(0, 1),
-				  hmt_fake_ino(vma));
-	if (fn_seq_pad)
-		fn_seq_pad(m, ' ');
-	else
-		seq_putc(m, ' ');
+	/* 自己拼行头（与 show_vma_header_prefix 同格式）：
+	 * 实测内核的 show_vma_header_prefix 在拿到 flags=0x1000fd /
+	 * pgoff=0x2000000 / dev=1 / ino 时却打出 ---p 00:00 0，原因未明；
+	 * 这里绕开该函数，直接用 seq_printf 打同一格式。 */
+	seq_printf(m, "%08lx-%08lx %c%c%c%c %08llx %02x:%02x %lu ",
+		   (unsigned long)vma->vm_start, (unsigned long)vma->vm_end,
+		   (flags & VM_READ) ? 'r' : '-',
+		   (flags & VM_WRITE) ? 'w' : '-',
+		   (flags & VM_EXEC) ? 'x' : '-',
+		   (flags & VM_MAYSHARE) ? 's' : 'p',
+		   (unsigned long long)HMT_WBUF_PGOFF,
+		   (unsigned int)MAJOR(MKDEV(0, 1)),
+		   (unsigned int)MINOR(MKDEV(0, 1)),
+		   (unsigned long)hmt_fake_ino(vma));
 	seq_puts(m, "/memfd:jit-cache (deleted)");
 	seq_putc(m, '\n');
 }
