@@ -104,6 +104,13 @@ static unsigned long (*fn_thp_orders)(struct vm_area_struct *vma,
 				      unsigned long orders);
 
 static bool hmt_ready __read_mostly;
+static bool hmt_write_armed __read_mostly;
+
+/* 只读状态给 WebUI 看；真正的开关仍是 hmt_enabled 模块参数 */
+module_param_named(hmt_ready, hmt_ready, bool, 0444);
+MODULE_PARM_DESC(hmt_ready, "hide_memory_traces core ready (read-only)");
+module_param_named(hmt_write_armed, hmt_write_armed, bool, 0444);
+MODULE_PARM_DESC(hmt_write_armed, "hide_memory_traces write keyword filter armed (read-only)");
 
 /* ---------------------------------------------------------------- 判定 */
 
@@ -540,10 +547,12 @@ int hmt_glue_init(void)
 	hmt_ready = true;
 
 	rc = susfs_hook_register(&hmt_write_reg);
-	if (rc < 0)
+	if (rc < 0) {
 		pr_warn("write keyword filter not installed (%d)\n", rc);
-	else
+	} else {
+		hmt_write_armed = true;
 		SUSFS_LOGI("hmt: write keyword filter armed\n");
+	}
 
 	SUSFS_LOGI("hmt: ready (enabled=%d)\n", hmt_enabled);
 	return 0;
@@ -553,4 +562,5 @@ void hmt_glue_exit(void)
 {
 	if (hmt_write_reg.backend != SUSFS_HOOK_BACKEND_NONE)
 		susfs_hook_unregister(&hmt_write_reg);
+	hmt_write_armed = false;
 }
