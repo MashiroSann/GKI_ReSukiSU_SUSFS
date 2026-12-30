@@ -52,8 +52,13 @@ MODULE_PARM_DESC(hmt_enabled, "hide_memory_traces: mask anonymous executable VMA
 /* 找不到真实 jit-cache 时的兜底 inode */
 #define HMT_FAKE_INO		0x40000UL
 
+/*
+ * 6.12 的 show_smap 用的是 (val) >> 10：Size/PageSize 传进去的都是字节数。
+ * 5.10 那版宏是 << (PAGE_SHIFT - 10)，只适用于以页为单位的计数；用在这里
+ * 会把值放大 4 倍（实测 smaps 里伪段 Size 变成 7766016 kB 而不是 1896 kB）。
+ */
 #define SEQ_PUT_DEC(str, val) \
-	seq_put_decimal_ull_width(m, str, (val) << (PAGE_SHIFT - 10), 8)
+	seq_put_decimal_ull_width(m, str, (val) >> 10, 8)
 
 /*
  * 6.12 的 struct mem_size_stats 副本。
