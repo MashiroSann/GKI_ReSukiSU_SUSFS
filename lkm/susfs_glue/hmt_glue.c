@@ -46,6 +46,19 @@ bool hmt_enabled = true;
 module_param_named(hmt_enabled, hmt_enabled, bool, 0644);
 MODULE_PARM_DESC(hmt_enabled, "hide_memory_traces: mask anonymous executable VMAs as ART jit-cache");
 
+/* 分项开关（二分用）：anon-exec 伪装 / smaps 伪块 / write 关键词过滤各自可关 */
+bool hmt_fake_exec = true;
+module_param_named(hmt_fake_exec, hmt_fake_exec, bool, 0644);
+MODULE_PARM_DESC(hmt_fake_exec, "hide_memory_traces: fake anonymous executable VMAs as jit-cache");
+
+bool hmt_smap_fake = true;
+module_param_named(hmt_smap_fake, hmt_smap_fake, bool, 0644);
+MODULE_PARM_DESC(hmt_smap_fake, "hide_memory_traces: fake the smaps block for those VMAs");
+
+bool hmt_write_kw = true;
+module_param_named(hmt_write_kw, hmt_write_kw, bool, 0644);
+MODULE_PARM_DESC(hmt_write_kw, "hide_memory_traces: scrub lsposed keywords on pipe writes");
+
 /* ART jit-cache 的 r-xs 代码段 pgoff：原生布局是数据段 pgoff 0、代码段
  * pgoff 0x02000000，伪装的是代码段，跟它一致 */
 #define HMT_WBUF_PGOFF		0x02000000ULL
@@ -135,7 +148,7 @@ static bool hmt_is_code_vma(const struct vm_area_struct *vma)
  */
 bool hmt_fake_memfd(const struct vm_area_struct *vma)
 {
-	if (!hmt_ready || !hmt_enabled)
+	if (!hmt_ready || !hmt_enabled || !hmt_fake_exec)
 		return false;
 	if (!vma)
 		return false;
@@ -349,7 +362,7 @@ static long __nocfi noinline hmt_write_do(const struct pt_regs *regs,
 
 	if (!orig)
 		return -ENOSYS;
-	if (!hmt_enabled || !count || count > HMT_WRITE_MAX)
+	if (!hmt_enabled || !hmt_write_kw || !count || count > HMT_WRITE_MAX)
 		return orig(regs);
 
 	f = fdget(fd);

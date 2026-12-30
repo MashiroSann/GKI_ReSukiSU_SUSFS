@@ -16,6 +16,7 @@ struct seq_file;
 struct vm_area_struct;
 
 extern bool hmt_enabled;
+extern bool hmt_smap_fake;
 
 int hmt_glue_init(void);
 void hmt_glue_exit(void);

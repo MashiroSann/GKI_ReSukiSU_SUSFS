@@ -58,7 +58,7 @@ SMAPS_ANCHOR = """static int __nocfi sus_map_show_smap_wrap(struct seq_file *m, 
 SMAPS_ADD = """	/* === HMT:BEGIN (smaps) ===
 	 * 不能透传给原 show_smap：那条路会按真实 vm_flags 打出 rwxp header 和
 	 * ex/me 的 VmFlags。这里自己 gather + 记账 + 完整打印。 */
-	if (hmt_fake_memfd((struct vm_area_struct *)v))
+	if (hmt_fake_memfd((struct vm_area_struct *)v) && hmt_smap_fake)
 		return hmt_show_smap_full(m, (struct vm_area_struct *)v);
 	/* === HMT:END (smaps) === */
 """
