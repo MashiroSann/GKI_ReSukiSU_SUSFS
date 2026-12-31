@@ -34,6 +34,7 @@
 #include <linux/string.h>
 #include <linux/uaccess.h>
 #include <linux/file.h>
+#include <linux/kprobes.h>
 #include <asm/unistd.h>
 
 #include "susfs_log.h"
@@ -517,27 +518,85 @@ static void hmt_fake_memfd_smap(struct hmt_mss *mss)
 	mss->swap = 0;
 	mss->swap_pss = 0;
 	mss->pss_dirty = mss->pss;
+	/* 伪段是 shmem 文件映射：PSS 归属从 anon 挪到 shmem（smaps_rollup 会打印） */
+	mss->pss_shmem += mss->pss_anon;
+	mss->pss_anon = 0;
 }
 
 /*
- * smaps：把 dirty 迁移到 clean、同步扣减 Anonymous。Rss 不变，
- * 因此不破坏任何求和校验。
+ * smaps_rollup 的合计走 smap_gather_stats() 逐个 VMA 累加，不走
+ * proc_pid_smaps_op 的 show 包装。挂一个 kretprobe：每个 VMA 累加完，
+ * 算出这个 VMA 对累加器的贡献（after - before），只把这份贡献做
+ * hmt_fake_memfd_smap 变换再加回去，这样 rollup 的字段与伪 smaps 块
+ * 求和一致（Anonymous/Private_*/Shared_* 等不再出现差额），也不会误改
+ * 之前其它 VMA 的累计值。
+ * 设备上 smap_gather_stats 的签名是 (vma, mss, last_vma_end)，
+ * hmt_show_smap_full() 已经用同样两个参数调通过它。
  */
-static void hmt_adjust_code_smap(struct hmt_mss *mss)
+struct hmt_gather_args {
+	struct vm_area_struct *vma;
+	struct hmt_mss *mss;
+	struct hmt_mss before;
+	bool fake;
+};
+
+static void hmt_mss_delta(const struct hmt_mss *before, const struct hmt_mss *after,
+			  struct hmt_mss *delta)
 {
-	unsigned long dirty;
+	const unsigned long *b = (const unsigned long *)before;
+	const unsigned long *a = (const unsigned long *)after;
+	unsigned long *d = (unsigned long *)delta;
+	unsigned long i;
 
-	dirty = mss->private_dirty + mss->shared_dirty;
-	if (!dirty)
-		return;
-
-	mss->private_clean += mss->private_dirty;
-	mss->shared_clean += mss->shared_dirty;
-	mss->private_dirty = 0;
-	mss->shared_dirty = 0;
-	if (mss->anonymous >= dirty)
-		mss->anonymous -= dirty;
+	for (i = 0; i < sizeof(struct hmt_mss) / sizeof(unsigned long); i++)
+		d[i] = a[i] - b[i];
 }
+
+static void hmt_mss_apply_delta(struct hmt_mss *acc, const struct hmt_mss *before,
+				const struct hmt_mss *contrib)
+{
+	unsigned long *x = (unsigned long *)acc;
+	const unsigned long *b = (const unsigned long *)before;
+	const unsigned long *c = (const unsigned long *)contrib;
+	unsigned long i;
+
+	for (i = 0; i < sizeof(struct hmt_mss) / sizeof(unsigned long); i++)
+		x[i] = b[i] + c[i];
+}
+
+static int hmt_gather_entry(struct kretprobe_instance *ri, struct pt_regs *regs)
+{
+	struct hmt_gather_args *a = (struct hmt_gather_args *)ri->data;
+
+	a->vma = (struct vm_area_struct *)regs->regs[0];
+	a->mss = (struct hmt_mss *)regs->regs[1];
+	a->fake = a->vma && a->mss && hmt_fake_memfd(a->vma);
+	if (a->fake)
+		memcpy(&a->before, a->mss, sizeof(a->before));
+	return 0;
+}
+
+static int hmt_gather_ret(struct kretprobe_instance *ri, struct pt_regs *regs)
+{
+	struct hmt_gather_args *a = (struct hmt_gather_args *)ri->data;
+	struct hmt_mss delta;
+
+	if (!a->fake)
+		return 0;
+	hmt_mss_delta(&a->before, a->mss, &delta);
+	hmt_fake_memfd_smap(&delta);
+	hmt_mss_apply_delta(a->mss, &a->before, &delta);
+	return 0;
+}
+
+static struct kretprobe hmt_gather_rp = {
+	.kp.symbol_name = "smap_gather_stats",
+	.entry_handler = hmt_gather_entry,
+	.handler = hmt_gather_ret,
+	.data_size = sizeof(struct hmt_gather_args),
+	.maxactive = 64,
+};
+static bool hmt_gather_rp_armed;
 
 static void hmt_emit_fake_vmflags(struct seq_file *m, struct vm_area_struct *vma)
 {
@@ -580,7 +639,6 @@ int __nocfi hmt_show_smap_full(struct seq_file *m,
 
 	fn_smap_gather_stats(vma, &mss, 0);
 	hmt_fake_memfd_smap(&mss);
-	hmt_adjust_code_smap(&mss);
 
 	hmt_show_fake_memfd(m, vma);
 
@@ -630,6 +688,14 @@ int hmt_glue_init(void)
 
 	hmt_ready = true;
 
+	rc = register_kretprobe(&hmt_gather_rp);
+	if (rc < 0) {
+		pr_warn("smaps_rollup gather kretprobe not installed (%d)\n", rc);
+	} else {
+		hmt_gather_rp_armed = true;
+		SUSFS_LOGI("hmt: smaps_rollup gather hook armed\n");
+	}
+
 	rc = susfs_hook_register(&hmt_write_reg);
 	if (rc < 0) {
 		pr_warn("write keyword filter not installed (%d)\n", rc);
@@ -644,6 +710,10 @@ int hmt_glue_init(void)
 
 void hmt_glue_exit(void)
 {
+	if (hmt_gather_rp_armed) {
+		unregister_kretprobe(&hmt_gather_rp);
+		hmt_gather_rp_armed = false;
+	}
 	if (hmt_write_reg.backend != SUSFS_HOOK_BACKEND_NONE)
 		susfs_hook_unregister(&hmt_write_reg);
 	hmt_write_armed = false;
