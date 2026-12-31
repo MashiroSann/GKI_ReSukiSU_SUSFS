@@ -86,7 +86,7 @@ jobs:
         run: |
           set -euo pipefail
           make -C "$KDIR" M="$PWD/kernel" ARCH=arm64 CC=clang LLVM=1 LLVM_IAS=1 \
-            modules -j"$(nproc)" 2>&1 | tail -60
+            modules -j"$(nproc)" 2>&1 | tail -200
           test -s kernel/susfs_guard_lkm.ko
           ls -l kernel/susfs_guard_lkm.ko
 
