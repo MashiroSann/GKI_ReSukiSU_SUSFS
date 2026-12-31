@@ -528,7 +528,7 @@ static void hmt_fake_memfd_smap(struct hmt_mss *mss)
  * proc_pid_smaps_op 的 show 包装。挂一个 kretprobe：每个 VMA 累加完，
  * 算出这个 VMA 对累加器的贡献（after - before），只把这份贡献做
  * hmt_fake_memfd_smap 变换再加回去，这样 rollup 的字段与伪 smaps 块
- * 求和一致（Anonymous/Private_*/Shared_* 等不再出现差额），也不会误改
+ * 求和一致（Anonymous、Private 与 Shared 系列等不再出现差额），也不会误改
  * 之前其它 VMA 的累计值。
  * 设备上 smap_gather_stats 的签名是 (vma, mss, last_vma_end)，
  * hmt_show_smap_full() 已经用同样两个参数调通过它。
