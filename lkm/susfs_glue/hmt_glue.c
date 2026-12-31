@@ -179,58 +179,85 @@ bool hmt_fake_memfd(const struct vm_area_struct *vma)
 	return true;
 }
 
-static bool hmt_is_jitcache_file(const struct file *file)
+static bool hmt_jitcache_kind(const struct file *file, bool *zygote)
 {
 	const struct dentry *dentry = file->f_path.dentry;
 	unsigned int len = dentry->d_name.len;
 
-	/* "memfd:jit-cache" 正好 15 字节 */
-	if (len != 15)
-		return false;
-	return !memcmp(dentry->d_name.name, "memfd:jit-cache", 15);
+	/* "memfd:jit-cache" 15 字节；"memfd:jit-zygote-cache" 22 字节 */
+	if (len == 15 && !memcmp(dentry->d_name.name, "memfd:jit-cache", 15)) {
+		*zygote = false;
+		return true;
+	}
+	if (len == 22 && !memcmp(dentry->d_name.name, "memfd:jit-zygote-cache", 22)) {
+		*zygote = true;
+		return true;
+	}
+	return false;
 }
 
 /*
  * 复用本进程真实 jit-cache 的 inode：让伪段在观测面上是同一个 inode
- * 的另一段窗口，distinct inode 计数不会异常。
+ * 的另一段窗口，distinct inode 计数不会异常。优先应用自己的
+ * memfd:jit-cache；没有时退回 zygote 的 memfd:jit-zygote-cache，
+ * 名字也相应换成 dalvik-zygote-jit-code-cache。
  * 6.12 没有 mm->mmap / vm_next，用 maple tree 迭代器；调用点都在
  * procfs 读路径上，maps 侧持 rcu_read_lock、smaps 侧持 mmap_read_lock。
  */
-static unsigned long hmt_real_jit_ino(const struct vm_area_struct *vma)
+static unsigned long hmt_real_jit_ino(const struct vm_area_struct *vma,
+				      bool *zygote)
 {
 	struct vma_iterator vmi;
 	struct vm_area_struct *v;
+	unsigned long zygote_ino = 0;
 
+	*zygote = false;
 	if (!vma->vm_mm)
 		return 0;
 
 	vma_iter_init(&vmi, vma->vm_mm, 0);
 	for_each_vma(vmi, v) {
+		bool z;
+
 		if (!v->vm_file)
 			continue;
-		if (!hmt_is_jitcache_file(v->vm_file))
+		if (!hmt_jitcache_kind(v->vm_file, &z))
 			continue;
-		return file_inode(v->vm_file)->i_ino;
+		if (!z)
+			return file_inode(v->vm_file)->i_ino;
+		if (!zygote_ino)
+			zygote_ino = file_inode(v->vm_file)->i_ino;
+	}
+	if (zygote_ino) {
+		*zygote = true;
+		return zygote_ino;
 	}
 	return 0;
 }
 
-static unsigned long hmt_fake_ino(const struct vm_area_struct *vma)
-{
-	unsigned long ino = hmt_real_jit_ino(vma);
-
-	return ino ? ino : HMT_FAKE_INO;
-}
-
 /*
- * 伪 jit-cache 段在 maps/smaps 里的 flags 视图：去掉当前写权限 VM_WRITE、
- * 置共享位并保留 VM_MAYWRITE（真实 jit-cache 的 r-xs 段带 mw）。
- * maps 头（只用 r/w/x 与 MAYSHARE）和 smaps 的 VmFlags 共用这一份。
+ * 伪 jit-cache 段在 maps/smaps 里的 flags 视图，逐位对齐真机 r-xs 段：
+ * rd ex sh mr mw me ms。不再从原 vma 的 vm_flags 派生，避免把
+ * VM_ACCOUNT / VM_SOFTDIRTY 这类真实位带进 VmFlags 输出。
  */
 static vm_flags_t hmt_fake_vm_flags(const struct vm_area_struct *vma)
 {
-	return (vma->vm_flags & ~VM_WRITE) |
-	       VM_SHARED | VM_MAYSHARE | VM_MAYWRITE;
+	(void)vma;
+	return VM_READ | VM_EXEC | VM_SHARED | VM_MAYREAD |
+	       VM_MAYWRITE | VM_MAYEXEC | VM_MAYSHARE;
+}
+
+/*
+ * 同 inode 的每个伪段 pgoff 各不相同（避免多个伪段 (inode,pgoff) 完全
+ * 一样被计数类检测器抓住）。偏移仍落在真 jit-cache 代码半区
+ * [0x2000000, 0x4000000) 内，保证 pgoff+size 不超过真实 memfd 大小。
+ */
+static unsigned long long hmt_fake_pgoff(const struct vm_area_struct *vma)
+{
+	unsigned long long pages =
+		((unsigned long long)vma->vm_start >> PAGE_SHIFT) & 0x1FFULL;
+
+	return HMT_WBUF_PGOFF + (pages << PAGE_SHIFT);
 }
 
 /* ---------------------------------------------------------------- 输出 */
@@ -245,13 +272,24 @@ void __nocfi hmt_show_fake_memfd(struct seq_file *m,
 				 const struct vm_area_struct *vma)
 {
 	vm_flags_t flags = hmt_fake_vm_flags(vma);
+	unsigned long long pgoff = hmt_fake_pgoff(vma);
+	const char *name = "[anon_shmem:dalvik-jit-code-cache]";
+	unsigned long ino;
+	bool zygote = false;
+	size_t line_start = m->count;
+
+	ino = hmt_real_jit_ino(vma, &zygote);
+	if (!ino) {
+		ino = HMT_FAKE_INO;
+	} else if (zygote) {
+		name = "[anon_shmem:dalvik-zygote-jit-code-cache]";
+	}
 
 	if (hmt_debug)
-		pr_info("hmt dbg: start=%lx end=%lx vm_flags=%lx flags=%lx pgoff=%lx dev=%u ino=%lx fn=%px\n",
+		pr_info("hmt dbg: start=%lx end=%lx vm_flags=%lx flags=%lx pgoff=%llx dev=%u ino=%lx\n",
 			(unsigned long)vma->vm_start, (unsigned long)vma->vm_end,
 			(unsigned long)vma->vm_flags, (unsigned long)flags,
-			(unsigned long)HMT_WBUF_PGOFF, (unsigned)MKDEV(0, 1),
-			hmt_fake_ino(vma), (void *)fn_show_vma_header_prefix);
+			pgoff, (unsigned)MKDEV(0, 1), ino);
 
 	/* 自己拼行头（与 show_vma_header_prefix 同格式）：
 	 * 实测内核的 show_vma_header_prefix 在拿到 flags=0x1000fd /
@@ -263,13 +301,16 @@ void __nocfi hmt_show_fake_memfd(struct seq_file *m,
 		   (flags & VM_WRITE) ? 'w' : '-',
 		   (flags & VM_EXEC) ? 'x' : '-',
 		   (flags & VM_MAYSHARE) ? 's' : 'p',
-		   (unsigned long long)HMT_WBUF_PGOFF,
+		   pgoff,
 		   (unsigned int)MAJOR(MKDEV(0, 1)),
 		   (unsigned int)MINOR(MKDEV(0, 1)),
-		   (unsigned long)hmt_fake_ino(vma));
-	/* 用本机真实 ART jit-code-cache 可执行段的名字；
-	 * 真机不存在 r-xs 权限的 /memfd:jit-cache (deleted) 条目。 */
-	seq_puts(m, "[anon_shmem:dalvik-jit-code-cache]");
+		   ino);
+	/* 对齐内核 show_vma_header_prefix()：seq_setwidth(72) + 一次 seq_pad，
+	 * 名字从第 73 列开始。必须用有界循环：seq 缓冲写满时 seq_putc 不再
+	 * 前进，若按 m->count < pad_to 无界循环会死循环（0cc99cc 卡死的根因）。 */
+	while (m->count < line_start + 73 && m->count < m->size)
+		seq_putc(m, ' ');
+	seq_puts(m, name);
 	seq_putc(m, '\n');
 }
 
@@ -299,6 +340,9 @@ static const struct hmt_kw hmt_kw[] = {
 	{ "lspatch",                sizeof("lspatch") - 1 },
 	{ "lsposed-bridge",         sizeof("lsposed-bridge") - 1 },
 	{ "lsphooker_",             sizeof("lsphooker_") - 1 },
+	{ "lsphooker",              sizeof("lsphooker") - 1 },
+	/* 放最后：让 xposedbridge / de.robv.android.xposed 先于它匹配 */
+	{ "xposed",                 sizeof("xposed") - 1 },
 };
 
 static inline char hmt_lc(char c)
@@ -457,20 +501,22 @@ static struct susfs_hook hmt_write_reg = {
 	.fp = &hmt_write_hook,
 };
 
-/* 伪 memfd 段：Anonymous 归零、dirty 迁移成 clean、换出页归零 */
+/* 伪 jit-cache 段：对齐真机 r-xs 段——驻留页全记 Shared_Dirty，
+ * Private_* / Shared_Clean / Anonymous / Swap 归零，Pss_Dirty 跟 Pss 一致。 */
 static void hmt_fake_memfd_smap(struct hmt_mss *mss)
 {
-	if (mss->private_dirty) {
-		mss->private_clean += mss->private_dirty;
-		mss->private_dirty = 0;
-	}
-	if (mss->shared_dirty) {
-		mss->shared_clean += mss->shared_dirty;
-		mss->shared_dirty = 0;
-	}
+	unsigned long resident = mss->shared_clean + mss->shared_dirty +
+				 mss->private_clean + mss->private_dirty;
+
+	mss->shared_dirty = resident;
+	mss->shared_clean = 0;
+	mss->private_dirty = 0;
+	mss->private_clean = 0;
 	mss->anonymous = 0;
+	mss->anonymous_thp = 0;
 	mss->swap = 0;
 	mss->swap_pss = 0;
+	mss->pss_dirty = mss->pss;
 }
 
 /*
